@@ -15,7 +15,7 @@ use super::webhooks::{
 use super::{
     AppState, RestartInProgressGuard, ScheduledRestart, config_requires_restart_with_route_status,
     current_update_platform, make_bridge_handler, prepare_routes_for_current_launch,
-    provider_route_restart_required_for_runtime, sync_provider_models_for_launch,
+    runtime_routes_need_restart, sync_provider_models_for_launch,
 };
 use crate::codex_config::codex_home;
 use crate::error_log;
@@ -64,6 +64,7 @@ pub(super) struct CodexAppVersionCache {
 
 fn runtime_feature_status_value(
     fast_context_tools_active: bool,
+    olem_active: bool,
     subagent_optimization_active: bool,
     active_notification_channel_count: usize,
     trace_log_write_protection_active: bool,
@@ -71,6 +72,7 @@ fn runtime_feature_status_value(
 ) -> Value {
     json!({
         "fastContextToolsActive": fast_context_tools_active,
+        "olemActive": olem_active,
         "subagentOptimizationActive": subagent_optimization_active,
         "notificationChannelsActive": active_notification_channel_count > 0,
         "activeNotificationChannelCount": active_notification_channel_count,
@@ -126,7 +128,7 @@ pub(super) async fn runtime_status_with_options(
     ) {
         (Some(runtime), Some(applied_models), Some(applied_subagent)) => {
             config_requires_restart_with_route_status(
-                provider_route_restart_required_for_runtime(&runtime.applied_config, &config),
+                runtime_routes_need_restart(runtime, &config),
                 &runtime.applied_config,
                 applied_models,
                 applied_subagent,
@@ -138,6 +140,9 @@ pub(super) async fn runtime_status_with_options(
     let fast_context_tools_active = runtime
         .as_ref()
         .is_some_and(|runtime| runtime.applied_config.fast_context_tools);
+    let olem_active = runtime
+        .as_ref()
+        .is_some_and(|runtime| runtime.applied_config.olem_active_this_launch);
     let subagent_optimization_active = runtime
         .as_ref()
         .is_some_and(|runtime| runtime.applied_config.subagent_optimization);
@@ -165,7 +170,7 @@ pub(super) async fn runtime_status_with_options(
     let mut status = json!({
         "configApply": super::config_apply::status(state),
         "running": runtime.is_some(),
-        "appVersion": env!("CARGO_PKG_VERSION"),
+        "appVersion": env!("CODEY_APP_VERSION"),
         "codeyUpdatePolicy": codey_update_policy,
         "clientPlatform": current_update_platform(),
         "activeProfileId": active_profile_id,
@@ -180,6 +185,7 @@ pub(super) async fn runtime_status_with_options(
         status.as_object_mut(),
         runtime_feature_status_value(
             fast_context_tools_active,
+            olem_active,
             subagent_optimization_active,
             active_notification_channel_count,
             trace_log_write_protection_active,
@@ -920,9 +926,10 @@ mod tests {
     #[test]
     fn runtime_feature_status_has_a_stable_public_json_contract() {
         assert_eq!(
-            runtime_feature_status_value(true, false, 2, true, false),
+            runtime_feature_status_value(true, true, false, 2, true, false),
             serde_json::json!({
                 "fastContextToolsActive": true,
+                "olemActive": true,
                 "subagentOptimizationActive": false,
                 "notificationChannelsActive": true,
                 "activeNotificationChannelCount": 2,
@@ -931,7 +938,7 @@ mod tests {
             })
         );
         assert_eq!(
-            runtime_feature_status_value(false, true, 0, false, true)["notificationChannelsActive"],
+            runtime_feature_status_value(false, false, true, 0, false, true)["notificationChannelsActive"],
             serde_json::Value::Bool(false)
         );
     }

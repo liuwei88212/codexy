@@ -227,7 +227,7 @@ async fn launch_context_recovery_clears_budgets_only_after_confirmation() {
         directory.path(),
         true,
         Some(&config.runtime_enabled_model_contexts()),
-        &[],
+        &Default::default(),
     )
     .unwrap_err()
     .context("准备运行时模型目录失败");
@@ -312,7 +312,7 @@ async fn launch_context_recovery_clears_budgets_only_after_confirmation() {
             directory.path(),
             true,
             Some(&config.runtime_enabled_model_contexts()),
-            &[],
+            &Default::default(),
         )
         .unwrap(),
         Some(source.clone())
@@ -1294,7 +1294,7 @@ async fn dropping_derived_official_routes_persists_the_route_removal() {
     });
     state.store.save(&config).unwrap();
 
-    crate::commands::official_accounts::drop_derived_official_routes(&state)
+    crate::commands::official_accounts::drop_derived_official_routes(&state, directory.path())
         .await
         .unwrap();
 
@@ -1321,7 +1321,7 @@ async fn dropping_derived_official_routes_persists_the_route_removal() {
 
     // 没有官方线路时重复调用不再改写配置。
     let revision = next.settings_revision;
-    crate::commands::official_accounts::drop_derived_official_routes(&state)
+    crate::commands::official_accounts::drop_derived_official_routes(&state, directory.path())
         .await
         .unwrap();
     assert_eq!(state.config.read().await.settings_revision, revision);

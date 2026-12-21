@@ -3,6 +3,19 @@
 use anyhow::Result;
 
 #[cfg(any(windows, target_os = "macos", test))]
+mod catalog_relay;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RuntimeModelCatalogPointer {
+    pub path: Option<std::path::PathBuf>,
+    pub hot_reloaded: bool,
+    pub supports_websockets: Option<bool>,
+    pub stream_max_retries: Option<u32>,
+}
+
+pub(crate) const CLI_WRAPPER_CATALOG_ENV: &str = "CODEY_CODEX_CLI_WRAPPER_MODEL_CATALOG";
+
+#[cfg(any(windows, target_os = "macos", test))]
 use anyhow::Context;
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -318,9 +331,11 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             CLI_WRAPPER_TARGET_ENV,
             CLI_WRAPPER_SOURCE_ENV,
             CLI_WRAPPER_OVERRIDES_ENV,
+            CLI_WRAPPER_CATALOG_ENV,
             CLI_WRAPPER_MISC_MODEL_ENV,
             CLI_WRAPPER_STDIN_RELAY_ENV,
             CLI_WRAPPER_SUBAGENT_ENV,
+            crate::olem_mcp::RUNTIME_TOOLS_ENV,
             CLI_WRAPPER_PORT_ENV,
             CLI_WRAPPER_TOKEN_ENV,
             CLI_WRAPPER_MARKER_ENV,
@@ -332,6 +347,15 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             && std::env::var_os(CLI_WRAPPER_SUBAGENT_ENV).as_deref() == Some(OsStr::new("1"))
         {
             command.env(crate::subagent_gate::RUNTIME_ACTIVE_ENV, "1");
+            // 门禁只信任本次启动由 Codey 生成的参数，不依据待重启的设置或用户 MCP 名授权。
+            if let Some((_, args)) = runtime_overrides
+                .iter()
+                .rev()
+                .filter_map(|entry| entry.split_once('='))
+                .find(|(key, _)| key.trim() == "mcp_servers.olem.args")
+            {
+                command.env(crate::olem_mcp::RUNTIME_TOOLS_ENV, args);
+            }
             command.env(
                 crate::subagent_gate::RUNTIME_ID_ENV,
                 uuid::Uuid::new_v4().to_string(),
@@ -652,6 +676,7 @@ fn forward_app_server_input(
 ) -> std::io::Result<()> {
     let mut line = Vec::new();
     let mut live_threads = std::collections::HashSet::<String>::new();
+    let relay = catalog_relay::CatalogRelay::new(runtime_overrides);
     loop {
         line.clear();
         if input.read_until(b'\n', &mut line)? == 0 {
@@ -699,57 +724,33 @@ fn forward_app_server_input(
                 .get_mut("params")
                 .and_then(serde_json::Value::as_object_mut)
             {
-                if method == "thread/resume"
-                    && params
-                        .get("model")
+                let force = params
+                    .remove("codeyRefreshModelCatalog")
+                    .and_then(|value| value.as_bool())
+                    == Some(true);
+                let cold = method != "thread/resume"
+                    || params
+                        .get("threadId")
                         .and_then(serde_json::Value::as_str)
-                        .is_some_and(|model| !model.trim().is_empty())
-                    && let Some(thread_id) =
-                        params.get("threadId").and_then(serde_json::Value::as_str)
-                {
-                    live_threads.insert(thread_id.to_owned());
-                }
+                        .is_some_and(|id| !live_threads.contains(id));
+                let pointer = (cold || force).then(|| relay.current()).flatten();
+                // 冷恢复的别名匹配和传给 app-server 的目录必须来自同一次读取。
+                let updated;
+                let overrides = if let Some(path) = pointer.as_ref().and_then(|p| p.path.as_ref()) {
+                    let mut entries = runtime_overrides.to_vec();
+                    entries.push(format!("model_catalog_json={}", serde_json::json!(path)));
+                    updated = entries;
+                    &updated[..]
+                } else {
+                    runtime_overrides
+                };
                 if method == "thread/resume"
-                    && params.get("model").is_none_or(|model| {
-                        model.is_null()
-                            || model.as_str().is_some_and(|model| model.trim().is_empty())
-                    })
                     && let Some(home) = codex_home
-                    && let Some(thread_id) =
-                        params.get("threadId").and_then(serde_json::Value::as_str)
-                    && !live_threads.contains(thread_id)
+                    && let Err(error) =
+                        restore_cold_selection(params, home, overrides, &mut live_threads)
                 {
-                    match restored_resume_settings(home, thread_id, runtime_overrides) {
-                        Ok(Some((model, effort))) => {
-                            params.insert("model".into(), model.into());
-                            if let Some(effort) = effort {
-                                if effort.is_null() {
-                                    if let Some(config) = params
-                                        .get_mut("config")
-                                        .and_then(serde_json::Value::as_object_mut)
-                                    {
-                                        config.remove("model_reasoning_effort");
-                                    }
-                                } else if params
-                                    .get("config")
-                                    .is_none_or(serde_json::Value::is_null)
-                                {
-                                    params.insert(
-                                        "config".into(),
-                                        serde_json::json!({"model_reasoning_effort":effort}),
-                                    );
-                                } else if let Some(config) = params
-                                    .get_mut("config")
-                                    .and_then(serde_json::Value::as_object_mut)
-                                {
-                                    config.insert("model_reasoning_effort".into(), effort);
-                                }
-                            }
-                        }
-                        Ok(None) => {}
-                        // 单向转发器无法发送 RPC 错误响应；保留请求和后续消息，错误仅写 stderr。
-                        Err(error) => eprintln!("Codey 恢复会话模型失败：{error:#}"),
-                    }
+                    // 单向中继无法返回 RPC 错误；元数据读取失败不能切断后续协议流。
+                    eprintln!("Codey 恢复会话模型失败：{error:#}");
                 }
                 let provider = router_provider_for_params(&method, params, runtime_overrides);
                 if method == "thread/resume" {
@@ -770,6 +771,9 @@ fn forward_app_server_input(
                             && key != "model_providers"
                             && !key.starts_with("model_providers.")
                     });
+                }
+                if let Some(pointer) = &pointer {
+                    relay.apply(params, pointer, force);
                 }
                 changed = true;
             }
@@ -826,22 +830,27 @@ fn rewrite_title_generation_request(
         params.insert("model".into(), model.into());
         changed = true;
     }
-    // Desktop 用 {enabled:false} 禁用 MCP。CLI 注入的 FastCtx 传输字段在
-    // 此覆盖层缺失时会使配置解析失败；补齐禁用条目的 command，不启动服务。
-    if let Some(server) = params
+    // Desktop 用 {enabled:false} 禁用 MCP。只补齐本次注入服务的传输字段，
+    // 防止标题请求解析失败；不启动服务或替换用户自己的传输配置。
+    if let Some(servers) = params
         .get_mut("config")
         .and_then(|config| config.get_mut("mcp_servers"))
-        .and_then(|servers| servers.get_mut("codey_fastctx"))
-        .and_then(serde_json::Value::as_object_mut)
-        && server.get("enabled").and_then(serde_json::Value::as_bool) == Some(false)
-        && !server.contains_key("command")
-        && !server.contains_key("url")
-        && let Some(command) =
-            runtime_override_string(runtime_overrides, "mcp_servers.codey_fastctx.command")
-                .filter(|command| !command.trim().is_empty())
     {
-        server.insert("command".into(), command.into());
-        changed = true;
+        for id in ["codey_fastctx", "olem"] {
+            if let Some(server) = servers
+                .get_mut(id)
+                .and_then(serde_json::Value::as_object_mut)
+                && server.get("enabled").and_then(serde_json::Value::as_bool) == Some(false)
+                && !server.contains_key("command")
+                && !server.contains_key("url")
+                && let Some(command) =
+                    runtime_override_string(runtime_overrides, &format!("mcp_servers.{id}.command"))
+                        .filter(|command| !command.trim().is_empty())
+            {
+                server.insert("command".into(), command.into());
+                changed = true;
+            }
+        }
     }
     changed
 }
@@ -854,6 +863,7 @@ pub(crate) fn app_server_input_relay_required(
     local_router_runtime_enabled(overrides)
         || misc_model.is_some_and(|model| !model.trim().is_empty())
         || runtime_override_string(overrides, "mcp_servers.codey_fastctx.command").is_some()
+        || runtime_override_string(overrides, "mcp_servers.olem.command").is_some()
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -863,8 +873,7 @@ fn restored_resume_settings(
     overrides: &[String],
 ) -> Result<Option<(String, Option<serde_json::Value>)>> {
     let saved = crate::session_model::read_for_resume(home, thread_id)?;
-    let model = resolve_resume_model(&saved, overrides)?;
-    Ok(model.map(|model| (model, saved.get("reasoningEffort").cloned())))
+    resolve_resume_model(&saved, overrides)
 }
 
 #[cfg(test)]
@@ -877,53 +886,151 @@ fn restored_resume_model(
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-fn resolve_resume_model(saved: &serde_json::Value, overrides: &[String]) -> Result<Option<String>> {
-    let Some(model) = saved.get("model").and_then(serde_json::Value::as_str) else {
+fn resolve_resume_model(
+    saved: &serde_json::Value,
+    overrides: &[String],
+) -> Result<Option<(String, Option<serde_json::Value>)>> {
+    use crate::model_id::{equal, model_alias, parse_alias};
+    use serde_json::Value;
+
+    let Some(model) = saved.get("model").and_then(Value::as_str) else {
         return Ok(None);
     };
     let Some(catalog_path) = runtime_override_string(overrides, "model_catalog_json") else {
-        return Ok(None);
+        // 只有单一原生目录时没有别名映射；不能将旧线路别名当作真实上游型号。
+        return Ok((parse_alias(model).is_none() && !model.trim().is_empty())
+            .then(|| (model.to_owned(), saved.get("reasoningEffort").cloned())));
     };
-    let catalog: serde_json::Value = serde_json::from_slice(&std::fs::read(catalog_path)?)?;
+    let catalog: Value = serde_json::from_slice(&std::fs::read(catalog_path)?)?;
     let models = catalog
         .get("models")
-        .and_then(serde_json::Value::as_array)
+        .and_then(Value::as_array)
+        .or_else(|| catalog.as_array())
         .context("模型目录缺少 models")?;
-    let slugs = models
-        .iter()
-        .filter_map(|entry| entry.get("slug")?.as_str())
-        .collect::<Vec<_>>();
-    // 当前稳定 ID 优先，不把包含斜杠的上游型号误解为失效的线路 ID。
-    if let Some(slug) = slugs
-        .iter()
-        .find(|slug| crate::model_id::equal(slug, model))
-    {
-        return Ok(Some((*slug).to_owned()));
-    }
-    let provider = saved
-        .get("modelProvider")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|provider| !provider.is_empty());
-    if let Some(provider) =
-        provider.filter(|provider| !crate::local_router::is_router_provider(provider))
-    {
-        let alias = crate::model_id::model_alias(provider, model);
-        return Ok(slugs
+    let exact = |name: &str| {
+        models
             .iter()
-            .find(|slug| crate::model_id::equal(slug, &alias))
-            .map(|slug| (*slug).to_owned()));
-    }
-    let mut matches = slugs.iter().filter(|slug| {
-        crate::model_id::parse_alias(slug)
-            .is_some_and(|alias| crate::model_id::equal(alias.upstream_model, model))
-    });
-    let first = matches.next();
-    Ok(if matches.next().is_none() {
-        first.map(|slug| (*slug).to_owned())
+            .find(|entry| entry["slug"].as_str().is_some_and(|slug| equal(slug, name)))
+    };
+    // 索引记录的是会话载体；单轮模型可能临时借用另一条线路，不能据此改变恢复身份。
+    let provider = saved["indexedModelProvider"]
+        .as_str()
+        .or_else(|| saved["modelProvider"].as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let native_route = saved["nativeRouteProviderId"].as_str();
+    let selected = if let Some(entry) = exact(model) {
+        // 已经带线路的稳定选择优先，不能把上游型号中的斜杠误当成失效的别名。
+        Some(entry)
+    } else if let Some(id) =
+        provider.filter(|id| *id != "openai" && !crate::local_router::is_router_provider(id))
+    {
+        exact(&model_alias(id, model))
+    } else if let Some(entry) = native_route.and_then(|id| exact(&model_alias(id, model))) {
+        Some(entry)
     } else {
-        None
-    })
+        // 账号不可用时最多接受一个明确匹配项；不同账号同名时不依赖目录排列顺序。
+        let native = native_route.is_some() || provider == Some("openai");
+        let mut candidates = models.iter().filter(|entry| {
+            entry["slug"]
+                .as_str()
+                .and_then(parse_alias)
+                .is_some_and(|alias| {
+                    equal(alias.upstream_model, model)
+                        && (!native
+                            || alias.provider_key == "openai"
+                            || crate::config::is_official_profile_id(alias.provider_key))
+                })
+        });
+        let first = candidates.next();
+        first.filter(|_| candidates.next().is_none())
+    };
+    let Some(entry) = selected else {
+        return Ok(None);
+    };
+    let slug = entry["slug"].as_str().context("恢复模型缺少标识")?;
+    let effort = saved.get("reasoningEffort").filter(|effort| {
+        effort.is_null()
+            || effort.as_str().is_some_and(|requested| {
+                entry["supported_reasoning_levels"]
+                    .as_array()
+                    .is_none_or(|levels| {
+                        levels.iter().any(|level| {
+                            level
+                                .as_str()
+                                .or_else(|| level["effort"].as_str())
+                                .is_some_and(|value| value.eq_ignore_ascii_case(requested))
+                        })
+                    })
+            })
+    });
+    Ok(Some((slug.to_owned(), effort.cloned())))
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn restore_cold_selection(
+    params: &mut serde_json::Map<String, serde_json::Value>,
+    home: &std::path::Path,
+    overrides: &[String],
+    live_threads: &mut std::collections::HashSet<String>,
+) -> Result<()> {
+    use serde_json::Value;
+
+    let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if live_threads.contains(thread_id)
+        || params.get("history").is_some_and(|value| !value.is_null())
+    {
+        return Ok(());
+    }
+    let config_model = params
+        .get("config")
+        .and_then(|config| config.get("model"))
+        .and_then(Value::as_str)
+        .filter(|model| !model.trim().is_empty());
+    // 桌面端有时仅在 config 中复制启动默认值，顶层明确选择（包括选回默认值）仍然优先。
+    let copied_default = params.get("model").is_some_and(Value::is_null)
+        && config_model.is_some_and(|model| {
+            runtime_override_string(overrides, "model")
+                .is_some_and(|default| crate::model_id::equal(&default, model))
+        });
+    if params.get("model").is_some_and(|model| {
+        !model.is_null() && !model.as_str().is_some_and(|name| name.trim().is_empty())
+    }) || (config_model.is_some() && !copied_default)
+    {
+        live_threads.insert(thread_id.to_owned());
+        return Ok(());
+    }
+    let restored = match params.get("path").filter(|path| !path.is_null()) {
+        Some(Value::String(path)) => {
+            let saved = crate::session_model::read_for_resume_path(home, thread_id, Some(path))?;
+            resolve_resume_model(&saved, overrides)?
+        }
+        Some(_) => return Ok(()),
+        None => restored_resume_settings(home, thread_id, overrides)?,
+    };
+    let Some((model, effort)) = restored else {
+        return Ok(());
+    };
+    params.insert("model".into(), model.into());
+    if copied_default && let Some(config) = params.get_mut("config").and_then(Value::as_object_mut)
+    {
+        config.remove("model");
+    }
+    if let Some(effort) = effort {
+        if effort.is_null() {
+            if let Some(config) = params.get_mut("config").and_then(Value::as_object_mut) {
+                config.remove("model_reasoning_effort");
+            }
+        } else {
+            let config = params.entry("config").or_insert(Value::Null);
+            if config.is_null() || config.is_object() {
+                config["model_reasoning_effort"] = effort;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

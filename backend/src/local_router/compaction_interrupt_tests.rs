@@ -446,8 +446,9 @@ async fn interrupt_leaves_another_active_thread_with_a_shared_session_running() 
         let bindings = router.bindings.lock().unwrap();
         assert!(!bindings.compacting.contains(&format!("thread-id:{THREAD}")));
         assert!(bindings.compacting.contains("thread-id:other"));
+        // 已有线程标识时不再持有父会话锁，兄弟线程可以独立压缩。
         assert!(
-            bindings
+            !bindings
                 .compacting
                 .contains(&format!("session-id:{THREAD}"))
         );

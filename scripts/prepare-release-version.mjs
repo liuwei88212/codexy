@@ -4,7 +4,7 @@ import { join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 const execute = promisify(execFile);
-import { validateReleaseVersion } from "./release-policy.mjs";
+import { cargoVersionForRelease, validateReleaseVersion } from "./release-policy.mjs";
 export { validateReleaseVersion } from "./release-policy.mjs";
 
 function section(text, name) {
@@ -25,7 +25,7 @@ function stringValue(text, key) {
 export function validateSourceVersions(packageText, cargoText) {
   const version = validateReleaseVersion(JSON.parse(packageText).version);
   const cargoVersion = stringValue(section(cargoText, "workspace.package"), "version");
-  if (version !== cargoVersion) throw new Error("源码 package.json 与 Cargo.toml 版本必须一致且符合 SemVer");
+  if (cargoVersionForRelease(version) !== cargoVersion) throw new Error("源码 package.json 与 Cargo.toml 版本必须一致（按修订号转换）");
   return version;
 }
 
@@ -89,11 +89,13 @@ export async function prepareReleaseVersion(build, root = process.cwd()) {
   const packageJson = JSON.parse(packageText);
   packageJson.version = version;
   const workspacePackage = section(cargoText, "workspace.package");
-  const nextCargo = cargoText.replace(workspacePackage, replaceVersion(workspacePackage, sourceVersion, version));
+  const sourceCargo = cargoVersionForRelease(sourceVersion);
+  const targetCargo = cargoVersionForRelease(version);
+  const nextCargo = cargoText.replace(workspacePackage, replaceVersion(workspacePackage, sourceCargo, targetCargo));
   const planned = [
     { path: "package.json", original: packageText, next: version === sourceVersion ? packageText : `${JSON.stringify(packageJson, null, 2)}\n` },
     { path: "Cargo.toml", original: cargoText, next: nextCargo },
-    { path: "Cargo.lock", original: lockText, next: updateLock(lockText, packages, sourceVersion, version) },
+    { path: "Cargo.lock", original: lockText, next: updateLock(lockText, packages, sourceCargo, targetCargo) },
   ];
   for (const file of planned) {
     file.current = await readFile(join(root, file.path), "utf8");

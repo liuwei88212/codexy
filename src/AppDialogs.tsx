@@ -27,7 +27,7 @@ import {
   nextVisibleModelCount,
   visibleModelOptions,
 } from "./modelPickerPagination";
-import { modelKey } from "./modelIds";
+import { canConfigureUltrafast, modelKey } from "./modelIds";
 import {
   Badge,
   Button,
@@ -59,6 +59,8 @@ type ModelPickerDialogProps = {
   modelState: ModelState;
   draftModelSet: Set<string>;
   draftModelContexts: Record<string, ModelContextConfig>;
+  draftModelUltrafast: Record<string, boolean>;
+  onUpdateDraftModelUltrafast: (model: string, value: boolean | undefined) => void;
   draftModelDefaultReasoningEfforts: Record<string, string>;
   onUpdateDraftModelDefaultReasoningEffort: (model: string, value: string) => void;
   draftReasoningEfforts: Record<string, ModelReasoningEffort[]>;
@@ -96,6 +98,8 @@ function ModelPickerDialogComponent({
   modelState,
   draftModelSet,
   draftModelContexts,
+  draftModelUltrafast = {},
+  onUpdateDraftModelUltrafast,
   draftModelDefaultReasoningEfforts = {},
   onUpdateDraftModelDefaultReasoningEffort,
   draftReasoningEfforts,
@@ -195,6 +199,9 @@ function ModelPickerDialogComponent({
         : new Set<string>(),
     [modelState.thirdPartyModels, open],
   );
+  const syncedUltrafast = useMemo(() => new Set(
+    modelState.syncedUltrafastModels?.map(modelKey),
+  ), [modelState.syncedUltrafastModels]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -330,6 +337,7 @@ function ModelPickerDialogComponent({
                     <strong className="break-words text-xs font-semibold text-[var(--codey-text,#1d1d1f)]">{model.displayName}</strong>
                   </div>
                   {!routeConfigReadOnly && <ModelSettingsFields model={model.slug} policy={draftModelContexts[model.slug]} disabled={isBusy}
+                    ultrafast={{ synced: syncedUltrafast.has(modelKey(model.slug)) }}
                     defaultReasoning={{
                       value: draftModelDefaultReasoningEfforts[modelKey(model.slug)] ?? "",
                       supportedLevels: model.supportedReasoningEfforts ?? [],
@@ -423,6 +431,11 @@ function ModelPickerDialogComponent({
                       onChange: (value) => onUpdateDraftModelDefaultReasoningEffort(model, value),
                     }}
                     onChange={(policy) => onUpdateDraftModelContext(model, policy)}
+                    ultrafast={canConfigureUltrafast(model) ? {
+                      synced: syncedUltrafast.has(key),
+                      override: draftModelUltrafast[key],
+                      onChange: (value) => onUpdateDraftModelUltrafast(model, value),
+                    } : undefined}
                     reasoning={{
                       efforts: draftReasoningEfforts[key] ?? [],
                       autoEfforts: reasoningEffortAutoByModel[key] ?? [],

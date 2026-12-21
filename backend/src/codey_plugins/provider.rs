@@ -38,9 +38,14 @@ pub struct PluginRouteSpec {
 
 #[allow(dead_code)]
 pub enum RouteChange {
+    ValidateUpsert {
+        spec: Box<PluginRouteSpec>,
+        create_if_missing: bool,
+    },
     Upsert {
         spec: Box<PluginRouteSpec>,
         create_if_missing: bool,
+        rebind_transport: bool,
     },
     Release,
 }
@@ -92,16 +97,44 @@ pub(crate) fn describe_if_declared(
     Ok(Some(spec))
 }
 
+pub(crate) fn validate_route(
+    plugin_id: &str,
+    spec: PluginRouteSpec,
+    create_if_missing: bool,
+) -> Result<(), String> {
+    let Some(handler) = handler() else {
+        return Ok(());
+    };
+    handler(
+        plugin_id,
+        RouteChange::ValidateUpsert {
+            spec: Box::new(spec),
+            create_if_missing,
+        },
+    )
+    .map(|_| ())
+}
+
 pub(crate) fn publish_route(
     plugin_id: &str,
     spec: PluginRouteSpec,
     create_if_missing: bool,
+) -> Result<Option<String>, String> {
+    publish_route_with_rebind(plugin_id, spec, create_if_missing, false)
+}
+
+pub(crate) fn publish_route_with_rebind(
+    plugin_id: &str,
+    spec: PluginRouteSpec,
+    create_if_missing: bool,
+    rebind_transport: bool,
 ) -> Result<Option<String>, String> {
     dispatch(
         plugin_id,
         RouteChange::Upsert {
             spec: Box::new(spec),
             create_if_missing,
+            rebind_transport,
         },
     )
 }

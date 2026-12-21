@@ -27,12 +27,12 @@ pub(crate) fn record_router_failure_nonblocking(
 pub(crate) struct RuntimeRouterEndpoint {
     pub base_url: String,
     pub token: String,
+    /// 只在当前监听实例有效，原生恢复地址泄露时也不能用于管理、账号或日志接口。
+    pub native_resume_token: String,
     pub supports_websockets: bool,
     /// 至少一条线路支持原生远程压缩；不影响统一 Provider 的选择。
     pub supports_remote_compaction: bool,
-    /// Official ChatGPT routes are available this launch. Codex keeps its
-    /// native OpenAI login for this provider; the independent router header
-    /// authenticates the loopback hop and the gateway isolates upstream auth.
+    /// 宿主登录和可用推理线路分别判断；上游认证仍按每次实际选中的线路隔离。
     pub requires_openai_auth: bool,
 }
 
@@ -42,7 +42,7 @@ impl RuntimeRouterEndpoint {
         format!(
             "{}/codey-native/{}/v1",
             self.base_url.trim_end_matches("/v1"),
-            self.token
+            self.native_resume_token
         )
     }
 
@@ -248,7 +248,7 @@ impl LocalRouter {
 
     pub(crate) async fn start_with_usage(
         config: &CodeyConfig,
-        account_usage_cache: Arc<tokio::sync::Mutex<crate::account_usage::AccountUsageCaches>>,
+        account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
     ) -> Result<Self> {
         Self::start_with_logger_and_usage(
             config,
@@ -261,7 +261,7 @@ impl LocalRouter {
     async fn start_with_logger_and_usage(
         config: &CodeyConfig,
         request_log: Arc<RouteRequestLogController>,
-        account_usage_cache: Arc<tokio::sync::Mutex<crate::account_usage::AccountUsageCaches>>,
+        account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
     ) -> Result<Self> {
         let listener = bind_router_listener().await?;
         Self::start_with_bound_listener(config, request_log, account_usage_cache, listener).await
@@ -270,7 +270,7 @@ impl LocalRouter {
     pub(super) async fn start_with_bound_listener(
         config: &CodeyConfig,
         request_log: Arc<RouteRequestLogController>,
-        account_usage_cache: Arc<tokio::sync::Mutex<crate::account_usage::AccountUsageCaches>>,
+        account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
         listener: TcpListener,
     ) -> Result<Self> {
         let address = listener
@@ -280,6 +280,7 @@ impl LocalRouter {
         let endpoint = RuntimeRouterEndpoint {
             base_url: format!("http://{address}/v1"),
             token,
+            native_resume_token: Uuid::new_v4().to_string(),
             supports_websockets: config.runtime_supports_websockets(),
             supports_remote_compaction: config.runtime_supports_remote_compaction(),
             requires_openai_auth: config.router_requires_openai_auth(),
@@ -391,6 +392,35 @@ impl LocalRouter {
     }
 }
 
+fn router_readiness_proxy_hint(response: &reqwest::Response) -> &'static str {
+    // 本地客户端已禁用代理。仅在没有 Codey 请求标识且有代理迹象时提示，不能把上游故障误判为劫持。
+    let headers = response.headers();
+    if headers.contains_key("x-codey-request-id") {
+        return "";
+    }
+    if matches!(
+        response.status().as_u16(),
+        301 | 302 | 307 | 308 | 403 | 407 | 502 | 503 | 504
+    ) || [
+        "via",
+        "proxy-authenticate",
+        "proxy-agent",
+        "proxy-connection",
+        "x-proxy-error",
+        "x-squid-error",
+        "x-forwarded-for",
+        "x-cache",
+        "server",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+    {
+        "（请检查系统代理、VPN 或 TUN 模式是否拦截 127.0.0.1 回环流量）"
+    } else {
+        ""
+    }
+}
+
 pub(super) async fn verify_router_endpoint(
     endpoint: &RuntimeRouterEndpoint,
     wait: Duration,
@@ -415,16 +445,17 @@ pub(super) async fn verify_router_endpoint(
             .send()
             .await
             .context("本地路由尚未响应就绪检查")?;
+        let hint = router_readiness_proxy_hint(&response);
         anyhow::ensure!(
             response.status() == reqwest::StatusCode::OK,
-            "本地路由就绪检查返回状态 {}",
+            "本地路由就绪检查返回状态 {}{hint}",
             response.status(),
         );
         let body = response
             .json::<Value>()
             .await
-            .context("本地路由就绪检查响应无效")?;
-        anyhow::ensure!(body.is_array(), "本地路由就绪检查未返回并发状态",);
+            .with_context(|| format!("本地路由就绪检查响应无效{hint}"))?;
+        anyhow::ensure!(body.is_array(), "本地路由就绪检查未返回并发状态{hint}");
         Ok(())
     })
     .await
@@ -893,7 +924,7 @@ pub(crate) fn accept_retry_delay(consecutive_failures: u32) -> Duration {
         .min(ACCEPT_RETRY_MAX_DELAY)
 }
 
-fn enable_downstream_keepalive(stream: &TcpStream) {
+pub(super) fn enable_downstream_keepalive(stream: &TcpStream) {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(UPSTREAM_TCP_KEEPALIVE_IDLE)
         .with_interval(UPSTREAM_TCP_KEEPALIVE_INTERVAL)
@@ -922,8 +953,7 @@ pub(crate) struct RouterServer {
     /// 超出后清空重建（代理地址变更是罕见操作，代价仅为重建连接）。
     pub(crate) proxied_clients: Mutex<HashMap<String, reqwest::Client>>,
     pub(crate) official_auth_path: PathBuf,
-    pub(crate) account_usage_cache:
-        Arc<tokio::sync::Mutex<crate::account_usage::AccountUsageCaches>>,
+    pub(crate) account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
     pub(crate) official_auth_cache: Arc<Mutex<crate::account_usage::OfficialAuthCaches>>,
     /// SIWC 直连凭据的读取缓存；与 `official_auth_cache` 分开，两套
     /// 凭据互不覆盖。
@@ -1111,6 +1141,9 @@ impl RouterSnapshot {
         let mut raw_models = HashMap::<String, Vec<AliasTarget>>::new();
         let mut default_official_provider = None;
         let mut default_official_rank = None;
+        let user_speed_tiers = std::cell::LazyCell::new(|| {
+            crate::model_catalog::user_catalog_model_speed_tiers(crate::codex_config::codex_home())
+        });
         for profile in config.runtime_profiles() {
             let provider_id = profile.provider_id().trim();
             // 凭据平面先于上游地址决定：SIWC 直连时对话走官方公开 API，
@@ -1175,20 +1208,35 @@ impl RouterSnapshot {
                     && config.route_supports_remote_compaction_this_launch(profile),
                 remote_compaction_protocol: profile.remote_compaction_protocol,
                 models: HashSet::new(),
+                model_speed_tiers: config
+                    .upstream_speed_tiers_by_provider
+                    .get(provider_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                model_ultrafast: config
+                    .model_ultrafast_by_provider
+                    .get(provider_id)
+                    .cloned()
+                    .unwrap_or_default(),
                 websocket_config: [0; 32],
                 context_config: [0; 32],
             };
             target.context_config = target.context_config_fingerprint();
             target.websocket_config = target.websocket_config_fingerprint();
             for model in config.routable_profile_models(profile) {
+                let alias = model_id::key(&model_alias(provider_id, &model));
+                if protocol != UpstreamProtocol::OpenAiResponses
+                    && let std::collections::btree_map::Entry::Vacant(entry) =
+                        target.model_speed_tiers.entry(model_id::key(&model))
+                    && let Some(tiers) = user_speed_tiers.get(&alias)
+                {
+                    entry.insert(tiers.clone());
+                }
                 let alias_target = AliasTarget {
                     provider_id: provider_id.to_string(),
                     model: model.clone(),
                 };
-                aliases.insert(
-                    model_id::key(&model_alias(provider_id, &model)),
-                    alias_target.clone(),
-                );
+                aliases.insert(alias, alias_target.clone());
                 raw_models
                     .entry(model_id::key(&model))
                     .or_default()
@@ -1655,6 +1703,8 @@ pub(crate) struct RouteTarget {
     pub(crate) supports_remote_compaction: bool,
     pub(crate) remote_compaction_protocol: crate::config::RemoteCompactionProtocol,
     pub(crate) models: HashSet<String>,
+    pub(crate) model_speed_tiers: BTreeMap<String, crate::model_catalog::ModelSpeedTiers>,
+    pub(crate) model_ultrafast: BTreeMap<String, bool>,
     pub(crate) websocket_config: [u8; 32],
     pub(crate) context_config: [u8; 32],
 }

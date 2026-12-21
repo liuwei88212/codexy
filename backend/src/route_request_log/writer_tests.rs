@@ -51,6 +51,7 @@ fn route_diagnostics_migrate_old_logs_and_roundtrip_without_losing_failed_attemp
     });
     entry.upstream_attempts = vec![
         UpstreamAttemptLog {
+            upload: None,
             sequence: 1,
             transport: UpstreamTransport::HttpSse,
             trigger: AttemptTrigger::Initial,
@@ -62,6 +63,7 @@ fn route_diagnostics_migrate_old_logs_and_roundtrip_without_losing_failed_attemp
             phase: AttemptPhase::ResponseHeaders,
         },
         UpstreamAttemptLog {
+            upload: None,
             sequence: 2,
             transport: UpstreamTransport::HttpSse,
             trigger: AttemptTrigger::PluginRetry,

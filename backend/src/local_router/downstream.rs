@@ -65,12 +65,13 @@ pub(crate) trait ResponsesDownstream: Send {
         Ok(false)
     }
 
-    fn prepare_adapted_response_context(&mut self, _body: &mut Value) -> Result<bool> {
-        Ok(false)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        None
     }
 
-    fn remember_adapted_response(&mut self, _response_id: &str, _output: &[Value]) -> Result<()> {
-        Ok(())
+    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
+        self.adapted_history()
+            .map_or(Ok(false), |history| history.prepare(body))
     }
 
     async fn write_error(
@@ -103,6 +104,34 @@ pub(crate) trait ResponsesDownstream: Send {
     async fn write_json(&mut self, status: u16, value: &Value) -> Result<()>;
     async fn start_event_stream(&mut self) -> Result<()>;
     async fn write_event(&mut self, event: &Value) -> Result<()>;
+    async fn write_borrowed_delta(
+        &mut self,
+        event_type: &'static str,
+        response_id: &str,
+        item_id: &str,
+        output_index: usize,
+        content_index: Option<usize>,
+        delta: &str,
+    ) -> Result<()> {
+        let event = match content_index {
+            Some(content_index) => json!({
+                "type": event_type,
+                "response_id": response_id,
+                "item_id": item_id,
+                "output_index": output_index,
+                "content_index": content_index,
+                "delta": delta,
+            }),
+            None => json!({
+                "type": event_type,
+                "response_id": response_id,
+                "item_id": item_id,
+                "output_index": output_index,
+                "delta": delta,
+            }),
+        };
+        self.write_event(&event).await
+    }
     async fn finish_event_stream(&mut self) -> Result<()>;
     /// 仅用于已成功交付并提交的压缩响应，传输收尾不再决定逻辑结果。
     async fn finish_delivered_compaction_stream(&mut self) {
@@ -308,12 +337,8 @@ where
             .prepare_native_http_fallback(route, headers, body)
     }
 
-    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
-        self.inner.prepare_adapted_response_context(body)
-    }
-
-    fn remember_adapted_response(&mut self, response_id: &str, output: &[Value]) -> Result<()> {
-        self.inner.remember_adapted_response(response_id, output)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        self.inner.adapted_history()
     }
 
     async fn write_error(
@@ -395,6 +420,43 @@ where
             if result.is_ok() {
                 probe.mark_response_started(200);
                 if responses_event_has_user_content(event) {
+                    probe.mark_first_downstream_content();
+                }
+            } else {
+                probe.mark_cancelled("downstream_event_write_failed");
+                probe.finish_cancelled();
+            }
+        }
+        result
+    }
+
+    async fn write_borrowed_delta(
+        &mut self,
+        event_type: &'static str,
+        response_id: &str,
+        item_id: &str,
+        output_index: usize,
+        content_index: Option<usize>,
+        delta: &str,
+    ) -> Result<()> {
+        if let Some(probe) = self.probe.as_ref() {
+            probe.observe_delta_event(event_type, Some(delta));
+        }
+        let result = self
+            .inner
+            .write_borrowed_delta(
+                event_type,
+                response_id,
+                item_id,
+                output_index,
+                content_index,
+                delta,
+            )
+            .await;
+        if let Some(probe) = self.probe.as_ref() {
+            if result.is_ok() {
+                probe.mark_response_started(200);
+                if !delta.is_empty() && responses_event_type_has_user_content(event_type) {
                     probe.mark_first_downstream_content();
                 }
             } else {
@@ -705,6 +767,28 @@ impl ResponsesDownstream for HttpResponsesDownstream {
         write_responses_sse_event(&mut self.stream, &event).await
     }
 
+    async fn write_borrowed_delta(
+        &mut self,
+        event_type: &'static str,
+        response_id: &str,
+        item_id: &str,
+        output_index: usize,
+        content_index: Option<usize>,
+        delta: &str,
+    ) -> Result<()> {
+        begin_compaction_delivery();
+        write_responses_sse_delta_event(
+            &mut self.stream,
+            event_type,
+            response_id,
+            item_id,
+            output_index,
+            content_index,
+            delta,
+        )
+        .await
+    }
+
     async fn finish_event_stream(&mut self) -> Result<()> {
         finish_chunked_response(&mut self.stream).await
     }
@@ -776,9 +860,12 @@ fn same_history_item(left: &Value, right: &Value) -> bool {
 
 #[derive(Debug, Default)]
 pub(crate) struct AdaptedResponsesHistory {
-    pub(crate) last: Option<(String, Vec<Value>)>,
-    pub(crate) pending_input: Option<Vec<Value>>,
+    pub(crate) last: Option<(String, Vec<Arc<Value>>)>,
+    pub(crate) last_id_hash: Option<[u8; 32]>,
+    pub(crate) pending_input: Option<Vec<Arc<Value>>>,
+    pending_input_bytes: usize,
     pub(crate) requires_native_http: bool,
+    last_requires_native_http: bool,
     /// Items the upstream streamed for the current turn. Streaming upstreams
     /// announce tool calls through output-item events and may omit them from
     /// the terminal `response.output`, so the terminal array alone cannot be
@@ -790,51 +877,22 @@ pub(crate) struct AdaptedResponsesHistory {
     budget: RetainedMemoryBudget,
 }
 
+fn combine_json_array_bytes(
+    existing_len: usize,
+    existing_bytes: usize,
+    added_len: usize,
+    added_bytes: usize,
+) -> usize {
+    if existing_len == 0 {
+        added_bytes
+    } else if added_len == 0 {
+        existing_bytes
+    } else {
+        existing_bytes.saturating_add(added_bytes).saturating_sub(1)
+    }
+}
+
 const STREAMED_OUTPUT_ITEM_LIMIT: usize = 512;
-
-/// 返回序列化正文所需字节数的保守下界，用于让大型历史准备走阻塞路径。
-fn json_value_reaches_serialized_threshold(value: &Value, threshold: usize) -> bool {
-    fn add_raw(bytes: &mut usize, added: usize, threshold: usize) -> bool {
-        *bytes = bytes.saturating_add(added);
-        *bytes >= threshold
-    }
-
-    fn add(value: &Value, bytes: &mut usize, threshold: usize) -> bool {
-        let added = match value {
-            Value::Null | Value::Bool(_) => 4,
-            Value::Number(number) => number.to_string().len(),
-            Value::String(text) => text.len().saturating_add(2),
-            Value::Array(items) => {
-                let structural = 2_usize.saturating_add(items.len().saturating_sub(1));
-                return add_raw(bytes, structural, threshold)
-                    || items.iter().any(|item| add(item, bytes, threshold));
-            }
-            Value::Object(object) => {
-                let structural = 2_usize
-                    .saturating_add(3_usize.saturating_mul(object.len()))
-                    .saturating_add(object.len().saturating_sub(1));
-                if add_raw(bytes, structural, threshold) {
-                    return true;
-                }
-                for (key, value) in object {
-                    if add_raw(bytes, key.len(), threshold) || add(value, bytes, threshold) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        };
-        add_raw(bytes, added, threshold)
-    }
-
-    let mut bytes = 0;
-    add(value, &mut bytes, threshold)
-}
-
-fn is_multi_thread_runtime() -> bool {
-    tokio::runtime::Handle::try_current()
-        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-}
 
 fn run_history_preparation<T>(offload: bool, prepare: impl FnOnce() -> T) -> T {
     if offload {
@@ -852,11 +910,33 @@ fn should_offload_history_preparation(body: &Value) -> bool {
 impl AdaptedResponsesHistory {
     pub(crate) fn clear_pending(&mut self) {
         self.pending_input = None;
+        self.pending_input_bytes = 0;
         self.pending_output.clear();
         self.pending_output_overflowed = false;
         self.budget
             .resize(self.last_bytes)
             .expect("releasing retained history budget cannot fail");
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.last = None;
+        self.last_id_hash = None;
+        self.last_requires_native_http = false;
+        self.last_bytes = 0;
+        self.clear_pending();
+    }
+
+    pub(crate) fn reset_pending_input_for_compaction(&mut self) {
+        self.pending_input = Some(Vec::new());
+        self.pending_input_bytes = 2;
+    }
+
+    pub(crate) fn last_response_id_hash(&self) -> Option<[u8; 32]> {
+        self.last_id_hash.or_else(|| {
+            self.last
+                .as_ref()
+                .map(|(response_id, _)| Sha256::digest(response_id.as_bytes()).into())
+        })
     }
 
     /// Retain the output items of the turn being built. A streaming upstream
@@ -952,10 +1032,7 @@ impl AdaptedResponsesHistory {
         !self.pending_output.is_empty()
     }
 
-    /// Merge the streamed items into the terminal array. Streamed items fill
-    /// positions the terminal event dropped; items the terminal event already
-    /// carries win. Items still missing their arguments are skipped, because a
-    /// replayed call without arguments is worse than a missing call.
+    /// 流式输出补齐终态缺失的条目和空推理，跳过缺少参数的工具调用。
     fn take_streamed_output(&mut self, terminal: &[Value]) -> Vec<Value> {
         let mut streamed = std::mem::take(&mut self.pending_output);
         if streamed.is_empty() {
@@ -969,11 +1046,21 @@ impl AdaptedResponsesHistory {
             }
             // 匿名输出也可能同时出现在流式事件和终态中；仅按位置去重，
             // 保留不同位置上内容相同的合法消息。
-            if merged.get(index) == Some(&item)
-                || merged
-                    .iter()
-                    .any(|existing| same_history_item(existing, &item))
+            if merged.get(index) == Some(&item) {
+                continue;
+            }
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|existing| same_history_item(existing, &item))
             {
+                // 终态有时只带推理 ID，保留同一条流式输出中可恢复的内容。
+                if existing["type"] == "reasoning"
+                    && item["type"] == "reasoning"
+                    && !replayable_reasoning_item(existing)
+                    && replayable_reasoning_item(&item)
+                {
+                    *existing = item;
+                }
                 continue;
             }
             if index < merged.len() {
@@ -1022,11 +1109,12 @@ impl AdaptedResponsesHistory {
         previous_history: Option<&Self>,
     ) -> Result<bool> {
         self.pending_input = None;
+        self.pending_input_bytes = 0;
         self.pending_output.clear();
         self.pending_output_overflowed = false;
         self.budget.resize(self.last_bytes)?;
         // Count without allocating a second encoded request. Reserve before
-        // cloning history into pending state and the expanded request body.
+        // retaining history in pending state and (for adapted routes) expanding the body.
         let request_bytes = bounded_json_bytes(body, MAX_REQUEST_BYTES)?;
         let Some(object) = body.as_object_mut() else {
             return Ok(false);
@@ -1036,10 +1124,16 @@ impl AdaptedResponsesHistory {
             .filter(|value| !value.is_null())
             .and_then(Value::as_str)
             .map(str::trim);
-        let (last, previous_bytes) = previous_history
-            .map_or((&self.last, self.last_bytes), |history| {
-                (&history.last, history.last_bytes)
-            });
+        let (last, previous_bytes, previous_requires_http) = previous_history.map_or(
+            (&self.last, self.last_bytes, self.last_requires_native_http),
+            |history| {
+                (
+                    &history.last,
+                    history.last_bytes,
+                    history.requires_native_http,
+                )
+            },
+        );
         let previous = if let Some(previous_response_id) = previous_response_id {
             if !native && !is_codey_synthetic_response_id(previous_response_id) {
                 return Ok(false);
@@ -1062,10 +1156,10 @@ impl AdaptedResponsesHistory {
         if expanded_bytes > MAX_REQUEST_BYTES {
             anyhow::bail!("展开后的会话历史超过上限，请先压缩上下文");
         }
-        self.budget.resize(
-            self.last_bytes
-                .saturating_add(expanded_bytes.saturating_mul(2)),
-        )?;
+        // RetainedMemoryBudget::resize 内部已乘以 REQUEST_MEMORY_BUDGET_MULTIPLIER (4x)，
+        // 这里不能再对 expanded_bytes 额外乘 2（否则 8x 会误杀合法的 40~64 MiB 续接请求）。
+        self.budget
+            .resize(self.last_bytes.saturating_add(expanded_bytes))?;
         let input = match object.get("input") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(input)) => input.clone(),
@@ -1073,26 +1167,47 @@ impl AdaptedResponsesHistory {
             Some(input @ (Value::String(_) | Value::Object(_))) => vec![input.clone()],
             Some(_) => return Ok(false),
         };
-        self.requires_native_http = previous_history
-            .is_some_and(|history| history.requires_native_http)
-            // A matched external snapshot already classified its full history.
-            // The local flag may instead describe an abandoned pending turn.
-            || (previous_history.is_none()
-                && previous.is_some_and(|context| context.iter().any(native_item_requires_http)))
+        let input_bytes = bounded_json_bytes(&input, MAX_REQUEST_BYTES)?;
+        self.requires_native_http = (previous.is_some() && previous_requires_http)
             || input.iter().any(native_item_requires_http);
-        let mut context = previous.cloned().unwrap_or_default();
-        context.extend(input);
+        let prev_len = previous.map_or(0, Vec::len);
+        let mut context = Vec::with_capacity(prev_len + input.len());
+        if let Some(prev) = previous {
+            context.extend(prev.iter().cloned());
+        }
+        context.extend(input.into_iter().map(Arc::new));
+        let pending_bytes = if previous.is_some() {
+            combine_json_array_bytes(
+                prev_len,
+                previous_bytes,
+                context.len() - prev_len,
+                input_bytes,
+            )
+        } else {
+            input_bytes
+        };
         if !expand || previous_response_id.is_none() {
             self.pending_input = Some(context);
+            self.pending_input_bytes = pending_bytes;
             return Ok(false);
         }
-        self.pending_input = Some(context.clone());
+        let expanded: Vec<Value> = context.iter().map(|item| (**item).clone()).collect();
+        self.pending_input = Some(context);
+        self.pending_input_bytes = pending_bytes;
         object.remove("previous_response_id");
-        object.insert("input".to_string(), Value::Array(context));
+        object.insert("input".to_string(), Value::Array(expanded));
         Ok(true)
     }
 
     pub(crate) fn remember(&mut self, response_id: &str, output: &[Value]) -> Result<()> {
+        self.stage_output(output)?;
+        self.commit_response(response_id);
+        Ok(())
+    }
+
+    // 先校验并预留本轮所需的空间。发送失败或取消时，clear_pending 会丢弃
+    // 本轮输入和输出，上一轮已交付的历史仍可用于续接。
+    pub(crate) fn stage_output(&mut self, output: &[Value]) -> Result<()> {
         if self.pending_input.is_none() {
             self.clear_pending();
             return Ok(());
@@ -1102,28 +1217,43 @@ impl AdaptedResponsesHistory {
         }
         let output = self.take_streamed_output(output);
         self.requires_native_http |= output.iter().any(native_item_requires_http);
-        let bytes = bounded_json_bytes(
-            self.pending_input
-                .as_ref()
-                .expect("pending input was checked"),
-            MAX_REQUEST_BYTES,
-        )?
-        .saturating_add(bounded_json_bytes(&output, MAX_REQUEST_BYTES)?);
+        let output_bytes = bounded_json_bytes(&output, MAX_REQUEST_BYTES)?;
+        let pending_len = self
+            .pending_input
+            .as_ref()
+            .expect("pending input was checked")
+            .len();
+        let bytes = combine_json_array_bytes(
+            pending_len,
+            self.pending_input_bytes,
+            output.len(),
+            output_bytes,
+        );
         if bytes > MAX_REQUEST_BYTES {
             anyhow::bail!("会话历史超过上限，请先压缩上下文");
         }
         self.budget
             .resize(self.last_bytes.saturating_add(bytes.saturating_mul(2)))?;
-        let mut context = self
-            .pending_input
-            .take()
-            .expect("pending input was checked");
-        context.extend(output);
-        // ponytail: Codex continuations are linear; retain branches only if a client needs them.
-        self.last = Some((response_id.to_string(), context));
-        self.last_bytes = bytes;
-        self.budget.resize(bytes)?;
+        self.pending_input
+            .as_mut()
+            .expect("pending input was checked")
+            .extend(output.into_iter().map(Arc::new));
+        self.pending_input_bytes = bytes;
         Ok(())
+    }
+
+    pub(crate) fn commit_response(&mut self, response_id: &str) {
+        let Some(context) = self.pending_input.take() else {
+            return;
+        };
+        // ponytail: Codex continuations are linear; retain branches only if a client needs them.
+        self.last_id_hash = Some(Sha256::digest(response_id.as_bytes()).into());
+        self.last = Some((response_id.to_string(), context));
+        self.last_requires_native_http = self.requires_native_http;
+        self.last_bytes = std::mem::take(&mut self.pending_input_bytes);
+        self.budget
+            .resize(self.last_bytes)
+            .expect("releasing retained history budget cannot fail");
     }
 }
 
@@ -1206,7 +1336,7 @@ mod history_tests {
                 assert!(!next.requires_native_http);
                 assert_eq!(
                     next.pending_input.unwrap(),
-                    vec![json!({"role":"user","content":"fresh"})]
+                    vec![Arc::new(json!({"role":"user","content":"fresh"}))]
                 );
             }
         }
@@ -1359,7 +1489,7 @@ mod history_tests {
             let mut history = AdaptedResponsesHistory {
                 last: Some((
                     "resp-retained".into(),
-                    vec![json!({"role":"assistant","content":"retained"})],
+                    vec![Arc::new(json!({"role":"assistant","content":"retained"}))],
                 )),
                 last_bytes: RETAINED_RESPONSE_BUDGET_BYTES,
                 ..Default::default()

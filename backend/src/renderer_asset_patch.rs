@@ -10,6 +10,8 @@
 //! 直接 fulfill；未命中才取响应正文，在请求它的页面里跑一次补丁入口。错过首个
 //! 文档的页面不强制重载，只在诊断里记为未覆盖。
 
+mod anchors;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::error_log;
+pub(crate) use anchors::PatchAnchorMatcher;
 
 /// 补丁脚本注入页面后暴露的纯函数入口：`(url, source) => patched | null`。
 const RENDERER_ASSET_PATCH_SCRIPT: &str = include_str!("renderer_asset_patch.js");
@@ -80,13 +83,69 @@ pub(crate) fn renderer_asset_patch_document_script(disable_pet: bool) -> String 
 struct ServiceHandle {
     debug_port: u16,
     disable_pet: bool,
+    candidates: Vec<String>,
     context: Arc<ServiceContext>,
     task: tokio::task::JoinHandle<()>,
 }
 
-/// Codex 启动前调用：替换旧服务，从端点一出现就开始挂载页面。
-pub(crate) fn start_service(debug_port: u16, disable_pet: bool) {
-    let context = Arc::new(ServiceContext::new(disable_pet, default_cache_dir()));
+/// 冷启动只扫描本次选择的安装包。旧版脚本沿用原有名单，不对全部脚本做通配拦截。
+pub(crate) async fn start_service(debug_port: u16, disable_pet: bool, app_dir: &Path) {
+    let app_dir = app_dir.to_path_buf();
+    let scan = tokio::task::spawn_blocking(move || {
+        let matcher = PatchAnchorMatcher::for_script(RENDERER_ASSET_PATCH_SCRIPT)?;
+        let cache_dir = default_cache_dir();
+        std::fs::create_dir_all(&cache_dir)?;
+        crate::renderer_asset_scan::load_or_scan_with_matcher(
+            &app_dir,
+            &cache_dir.join("numeric-assets.json"),
+            &matcher,
+        )
+    })
+    .await;
+    let candidates = match scan {
+        Ok(Ok(outcome)) => {
+            log_service_event(
+                "renderer_asset_patch.asset_scan",
+                json!({
+                    "cached": outcome.cached,
+                    "candidates": outcome.scan.candidates.len(),
+                    "cacheError": outcome.cache_write_error,
+                }),
+            );
+            outcome.scan.candidates
+        }
+        Ok(Err(error)) => {
+            log_service_event(
+                "renderer_asset_patch.asset_scan_failed",
+                json!({"error": error.to_string()}),
+            );
+            Vec::new()
+        }
+        Err(error) => {
+            log_service_event(
+                "renderer_asset_patch.asset_scan_failed",
+                json!({"error": error.to_string()}),
+            );
+            Vec::new()
+        }
+    };
+    replace_service(debug_port, disable_pet, candidates);
+}
+
+fn replace_service(debug_port: u16, disable_pet: bool, candidates: Vec<String>) {
+    let mut context = ServiceContext::new(disable_pet, default_cache_dir());
+    // 缓存属于用户可写数据，不允许其中的通配符、路径或 URL 扩大拦截范围。
+    let patterns = context.patterns.as_array_mut().expect("asset patterns");
+    for path in &candidates {
+        if numeric_asset_name(path.strip_prefix("async/").unwrap_or(path)) {
+            patterns.push(json!({
+                "urlPattern": format!("app://*/assets/{path}*"),
+                "resourceType": "Script",
+                "requestStage": "Request",
+            }));
+        }
+    }
+    let context = Arc::new(context);
     let task = tokio::spawn(run_service(debug_port, context.clone()));
     let previous = service_slot()
         .lock()
@@ -94,6 +153,7 @@ pub(crate) fn start_service(debug_port: u16, disable_pet: bool) {
         .replace(ServiceHandle {
             debug_port,
             disable_pet,
+            candidates,
             context,
             task,
         });
@@ -104,18 +164,20 @@ pub(crate) fn start_service(debug_port: u16, disable_pet: bool) {
 
 /// 注入路径调用：同一端口的服务仍在运行时什么都不做。
 pub(crate) fn ensure_service(debug_port: u16, disable_pet: bool) {
-    let running = service_slot()
-        .lock()
-        .expect("patch service slot poisoned")
-        .as_ref()
-        .is_some_and(|service| {
-            service.debug_port == debug_port
-                && service.disable_pet == disable_pet
-                && !service.task.is_finished()
-        });
-    if !running {
-        start_service(debug_port, disable_pet);
-    }
+    let candidates = {
+        let guard = service_slot().lock().expect("patch service slot poisoned");
+        match guard
+            .as_ref()
+            .filter(|service| service.debug_port == debug_port)
+        {
+            Some(service) if service.disable_pet == disable_pet && !service.task.is_finished() => {
+                return;
+            }
+            Some(service) => service.candidates.clone(),
+            None => Vec::new(),
+        }
+    };
+    replace_service(debug_port, disable_pet, candidates);
 }
 
 /// 某个页面的拦截统计；服务未挂上该页面时返回 None。
@@ -866,6 +928,20 @@ impl PatchCache {
             }
         }
     }
+}
+
+pub(crate) fn numeric_asset_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".js") else {
+        return false;
+    };
+    let Some((id, hash)) = stem.split_once('.') else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 10
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && (8..=32).contains(&hash.len())
+        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// 形如 `app-initial-90eb42395b7d.js`：文件名里有一段至少 8 位的十六进制哈希。

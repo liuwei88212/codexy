@@ -20,7 +20,7 @@ use crate::codex_config_guidance::{
     remove_subagent_guidance, subagent_source_config,
 };
 use crate::config::{
-    CodeyConfig, SUBAGENT_REASONING_EFFORTS, SUBAGENT_ROLE_DEFAULT, SUBAGENT_ROLE_IDS,
+    CodeyConfig, OlemConfig, SUBAGENT_REASONING_EFFORTS, SUBAGENT_ROLE_DEFAULT, SUBAGENT_ROLE_IDS,
     SubagentRoleConfig, default_config_path,
 };
 #[cfg(test)]
@@ -29,11 +29,16 @@ use crate::fs_util::timestamp_millis;
 use crate::local_router::{self, RuntimeRouterEndpoint};
 
 mod context_budget;
+pub(crate) use context_budget::GlobalContextBudget;
 mod fastctx;
 mod fs_io;
+mod olem;
+mod olem_gain;
 mod repair;
 mod runtime_role_transaction;
 
+pub(crate) use olem::{OlemStatus, binary_path as olem_binary_path, olem_status};
+pub(crate) use olem_gain::query_olem_gain;
 pub(crate) use repair::{ConfigRepairFailure, repair_codex_config};
 
 use fastctx::{
@@ -95,6 +100,8 @@ struct RuntimeConfigLease {
     remote_compaction_models: HashSet<String>,
     #[serde(default)]
     fastctx_command: Option<PathBuf>,
+    #[serde(default)]
+    olem: Option<olem::Runtime>,
     #[serde(default)]
     subagent_optimization_applied: bool,
     #[serde(default)]
@@ -220,9 +227,10 @@ pub(crate) struct RuntimeRouterConfigOptions<'a> {
     pub remote_compaction_models: Option<&'a [String]>,
     pub use_official_catalog: bool,
     pub model_contexts: Option<&'a BTreeMap<String, crate::config::ModelContextConfig>>,
-    pub required_catalog_models: &'a [String],
+    pub required_catalog_models: &'a crate::model_catalog::RequiredCatalogModels,
     pub default_model: Option<&'a str>,
     pub fast_context_tools: bool,
+    pub olem: OlemConfig,
     pub subagent_optimization: bool,
     pub subagent_model: &'a str,
     pub subagent_reasoning_effort: &'a str,
@@ -233,8 +241,12 @@ pub(crate) struct RuntimeRouterConfigOptions<'a> {
 
 #[derive(Debug)]
 pub(crate) struct AppliedRuntimeRouterConfig {
+    pub model_catalog_path: Option<PathBuf>,
+    pub global_context_budget: GlobalContextBudget,
+    pub context_budget_lease_active: bool,
     pub runtime_config_overrides: Vec<String>,
     pub fast_context_tools_active: bool,
+    pub olem_active: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -247,12 +259,13 @@ pub(crate) struct FastContextToolsStatus {
 }
 
 struct RouterApplyOptions<'a> {
+    olem: Option<olem::Runtime>,
     local_router: Option<&'a RuntimeRouterEndpoint>,
     remote_compaction_models: Option<&'a [String]>,
     stream_max_retries: u32,
     use_official_catalog: bool,
     model_contexts: Option<&'a BTreeMap<String, crate::config::ModelContextConfig>>,
-    required_catalog_models: &'a [String],
+    required_catalog_models: &'a crate::model_catalog::RequiredCatalogModels,
     default_model: Option<&'a str>,
     fastctx_command: Option<&'a Path>,
     subagent_optimization: bool,
@@ -318,6 +331,7 @@ pub(crate) fn apply_runtime_router_config(
             required_catalog_models: options.required_catalog_models,
             default_model,
             fastctx_command: fastctx_command.as_deref(),
+            olem: olem::Runtime::resolve(options.olem),
             subagent_optimization,
             subagent_model: options.subagent_model,
             subagent_reasoning_effort: options.subagent_reasoning_effort,
@@ -395,6 +409,7 @@ fn apply_isolated_runtime_router_config(
     options: RouterApplyOptions<'_>,
 ) -> Result<AppliedRuntimeRouterConfig> {
     let RouterApplyOptions {
+        olem,
         local_router,
         remote_compaction_models,
         stream_max_retries,
@@ -414,6 +429,10 @@ fn apply_isolated_runtime_router_config(
     fs::create_dir_all(home)?;
     let config_path = home.join("config.toml");
     let hooks_path = home.join("hooks.json");
+    if olem.is_some() {
+        // 等长写入的配置时间戳在 Windows 上可能不变，启动时不能沿用上次的冲突检测。
+        ConfigManager::new(&config_path).reload()?;
+    }
     let original_config = if local_router.is_some() {
         Some(read_or_create_codex_config(&config_path)?)
     } else {
@@ -479,15 +498,39 @@ fn apply_isolated_runtime_router_config(
 
     let constraints_dir = marker.with_file_name(CODEY_CONSTRAINTS_DIR);
     create_private_dir_all(&constraints_dir)?;
-    let fastctx_instructions = if fastctx_namespace.is_some() {
-        rebuild_constraint_file(
-            &constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE),
-            CODEY_FASTCTX_GUIDANCE,
-        )?;
-        Some(CODEY_FASTCTX_GUIDANCE.to_string())
+    let existing_hooks_needed = subagent_optimization || fastctx_namespace.is_some() || scope_guard;
+    let (original_hooks, olem) = if olem.is_some() {
+        match olem::project_file(&hooks_path) {
+            Ok(bytes) => (bytes, olem),
+            Err(_) if !existing_hooks_needed => (None, None),
+            // Olem 的额外探测限制不能阻止既有工具按原流程启动。
+            Err(_) => (read_optional(&hooks_path)?, None),
+        }
+    } else if existing_hooks_needed {
+        (read_optional(&hooks_path)?, None)
     } else {
-        None
+        (None, None)
     };
+    // 项目配置、用户服务以及钩子均优先于内置工具，不覆盖也不重复注册。
+    let olem = olem.filter(|runtime| {
+        let Ok(status) =
+            olem::configuration_status(home, &persistent, original_hooks.as_deref(), None)
+        else {
+            return false;
+        };
+        if !status.configuration_allows_registration() {
+            return false;
+        }
+        let mut candidate = effective_document.clone();
+        if olem::register(&mut candidate, runtime).is_err() {
+            return false;
+        }
+        effective_document = candidate;
+        true
+    });
+    let olem_hooks = olem.as_ref().and_then(olem::Runtime::hooks);
+    let tool_instructions =
+        tool_instructions(&constraints_dir, fastctx_namespace.is_some(), olem.as_ref())?;
     let runtime_roles =
         runtime_subagent_roles(subagent_roles, subagent_model, subagent_reasoning_effort);
     let registered_subagent_roles = if subagent_optimization {
@@ -522,7 +565,7 @@ fn apply_isolated_runtime_router_config(
         let runtime_agents = prepare_runtime_agent_files(
             &constraints_dir,
             &registration_roles,
-            fastctx_instructions.as_deref(),
+            tool_instructions.as_deref(),
             remote_compaction_models.as_ref(),
         )?;
         (Some(collaboration_hint), runtime_agents)
@@ -531,16 +574,12 @@ fn apply_isolated_runtime_router_config(
     };
     apply_isolated_prompt_sources(
         &mut effective_document,
-        fastctx_instructions.as_deref(),
+        tool_instructions.as_deref(),
         collaboration_hint.as_deref(),
     )?;
 
-    let runtime_hooks_enabled = subagent_optimization || fastctx_namespace.is_some() || scope_guard;
-    let original_hooks = if runtime_hooks_enabled {
-        read_optional(&hooks_path)?
-    } else {
-        None
-    };
+    let runtime_hooks_enabled = existing_hooks_needed || olem_hooks.is_some();
+    let original_hooks = original_hooks.filter(|_| runtime_hooks_enabled);
     let subagent_hook_commands = subagent_optimization
         .then(crate::subagent_gate::hook_commands)
         .transpose()?;
@@ -566,11 +605,13 @@ fn apply_isolated_runtime_router_config(
             fastctx_hook_commands.as_ref(),
             combined_hook_commands.as_ref(),
             scope_guard_hook_commands.as_ref(),
+            olem_hooks,
         )?;
         (Some(contents), trust_entries)
     } else {
         (None, Vec::new())
     };
+    let no_requirements = Default::default();
     if let Some(path) = resolved_runtime_model_catalog_path(
         &effective_document,
         home,
@@ -578,7 +619,7 @@ fn apply_isolated_runtime_router_config(
         if local_router.is_some() && use_official_catalog {
             required_catalog_models
         } else {
-            &[]
+            &no_requirements
         },
     )? {
         effective_document["model_catalog_json"] = value(path.to_string_lossy().into_owned());
@@ -593,6 +634,7 @@ fn apply_isolated_runtime_router_config(
         &effective_document,
         &runtime_agents,
         fastctx_namespace,
+        olem.as_ref(),
         local_router.map(|_| local_router::ROUTER_PROVIDER_ID),
         &hook_trust_entries,
         scope_guard,
@@ -632,7 +674,10 @@ fn apply_isolated_runtime_router_config(
         backup_dir: backup_dir.clone(),
         local_router_applied: local_router.is_some(),
         remote_compaction_models: remote_compaction_models.unwrap_or_default(),
-        fastctx_command: fastctx_command.map(Path::to_path_buf),
+        fastctx_command: fastctx_command
+            .filter(|_| fastctx_namespace.is_some())
+            .map(Path::to_path_buf),
+        olem,
         subagent_optimization_applied: subagent_optimization,
         subagent_model: subagent_model.to_string(),
         subagent_reasoning_effort: subagent_reasoning_effort.to_string(),
@@ -656,7 +701,11 @@ fn apply_isolated_runtime_router_config(
 
     let inputs_unchanged = codex_config_matches(&config_path, original_config.as_deref())?
         && (!runtime_hooks_enabled
-            || optional_file_matches(&hooks_path, original_hooks.as_deref())?);
+            || if state.olem.as_ref().and_then(olem::Runtime::hooks).is_some() {
+                olem::project_file(&hooks_path).is_ok_and(|bytes| bytes == original_hooks)
+            } else {
+                optional_file_matches(&hooks_path, original_hooks.as_deref())?
+            });
     if !inputs_unchanged {
         discard_runtime_lease(home, marker, &backup_dir).with_context(|| {
             "Codex 配置在 Codey 保存隔离约束快照后发生变化；取消启动时清理租约失败，恢复备份已保留"
@@ -712,8 +761,12 @@ fn apply_isolated_runtime_router_config(
     }
 
     Ok(AppliedRuntimeRouterConfig {
+        model_catalog_path: resolved_model_catalog_path(&effective_document, home),
+        global_context_budget: GlobalContextBudget::from_document(&persistent),
+        context_budget_lease_active: state.context_budget.is_some(),
         runtime_config_overrides,
-        fast_context_tools_active: fastctx_command.is_some(),
+        fast_context_tools_active: fastctx_namespace.is_some(),
+        olem_active: state.olem.is_some(),
     })
 }
 
@@ -738,9 +791,10 @@ fn apply_isolated_test_runtime_config(
             stream_max_retries: 5,
             use_official_catalog,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             default_model: None,
             fastctx_command,
+            olem: None,
             subagent_optimization,
             subagent_model,
             subagent_reasoning_effort,
@@ -831,13 +885,13 @@ fn registered_roles_for_lease(state: &RuntimeConfigLease) -> Vec<String> {
 fn prepare_runtime_agent_files(
     constraints_dir: &Path,
     roles: &BTreeMap<String, SubagentRoleConfig>,
-    fastctx_instructions: Option<&str>,
+    tool_instructions: Option<&str>,
     remote_compaction_models: Option<&HashSet<String>>,
 ) -> Result<Vec<RuntimeAgentRegistration>> {
     let plans = plan_runtime_agent_files(
         constraints_dir,
         roles,
-        fastctx_instructions,
+        tool_instructions,
         remote_compaction_models,
     )?;
     let mut registrations = Vec::with_capacity(plans.len());
@@ -884,7 +938,7 @@ fn remove_unplanned_runtime_agent_files(
 fn plan_runtime_agent_files(
     constraints_dir: &Path,
     roles: &BTreeMap<String, SubagentRoleConfig>,
-    fastctx_instructions: Option<&str>,
+    tool_instructions: Option<&str>,
     remote_compaction_models: Option<&HashSet<String>>,
 ) -> Result<Vec<RuntimeAgentPlan>> {
     let mut plans = Vec::with_capacity(roles.len());
@@ -910,7 +964,7 @@ fn plan_runtime_agent_files(
             source,
             role,
             selection,
-            fastctx_instructions,
+            tool_instructions,
             remote_compaction_models,
         )?;
         let content_sha256 = crate::fs_util::sha256_hex(&contents);
@@ -941,7 +995,7 @@ fn render_runtime_agent(
     source: &str,
     role: &str,
     selection: &SubagentRoleConfig,
-    fastctx_instructions: Option<&str>,
+    tool_instructions: Option<&str>,
     remote_compaction_models: Option<&HashSet<String>>,
 ) -> Result<(Vec<u8>, String)> {
     let mut document = parse_document(source).context("解析 Codey 子代理约束文件失败")?;
@@ -959,7 +1013,7 @@ fn render_runtime_agent(
         .filter(|description| !description.is_empty())
         .with_context(|| format!("Codey 子代理约束文件缺少非空 description：{role}"))?
         .to_string();
-    if let Some(instructions) = fastctx_instructions {
+    if let Some(instructions) = tool_instructions {
         append_table_constraint_text(
             document.as_table_mut(),
             "developer_instructions",
@@ -997,7 +1051,7 @@ fn runtime_agent_hashes(registrations: &[RuntimeAgentRegistration]) -> BTreeMap<
 
 fn apply_isolated_prompt_sources(
     document: &mut DocumentMut,
-    fastctx_instructions: Option<&str>,
+    tool_instructions: Option<&str>,
     collaboration_hint: Option<&str>,
 ) -> Result<()> {
     remove_guidance_from_table(
@@ -1010,7 +1064,7 @@ fn apply_isolated_prompt_sources(
         "developer_instructions",
         remove_subagent_guidance,
     );
-    if let Some(instructions) = fastctx_instructions {
+    if let Some(instructions) = tool_instructions {
         append_table_constraint_text(
             document.as_table_mut(),
             "developer_instructions",
@@ -1036,7 +1090,7 @@ fn apply_isolated_prompt_sources(
         "subagent_developer_instructions",
         remove_subagent_guidance,
     );
-    if let Some(instructions) = fastctx_instructions {
+    if let Some(instructions) = tool_instructions {
         append_table_constraint_text(
             multi_agent,
             "subagent_developer_instructions",
@@ -1233,7 +1287,11 @@ fn reconcile_runtime_subagent_roles_with_compaction(
         &config.subagent_reasoning_effort,
     )?;
     let constraints_dir = marker.with_file_name(CODEY_CONSTRAINTS_DIR);
-    let fastctx_instructions = runtime_fastctx_instructions(&constraints_dir, &state)?;
+    let tool_instructions = tool_instructions(
+        &constraints_dir,
+        state.fastctx_command.is_some(),
+        state.olem.as_ref(),
+    )?;
     // Router enablement belongs to the running process. Pending settings must
     // not add provider overrides to a process launched without the router.
     let remote_compaction_models = state
@@ -1242,7 +1300,7 @@ fn reconcile_runtime_subagent_roles_with_compaction(
     let plans = plan_runtime_agent_files(
         &constraints_dir,
         &registration_roles,
-        fastctx_instructions.as_deref(),
+        tool_instructions.as_deref(),
         remote_compaction_models,
     )
     .context("预检 Codey 子代理运行时配置失败；未写入运行时配置")?;
@@ -1317,19 +1375,23 @@ fn runtime_agent_plan_hashes(plans: &[RuntimeAgentPlan]) -> BTreeMap<String, Str
         .collect()
 }
 
-fn runtime_fastctx_instructions(
+fn tool_instructions(
     constraints_dir: &Path,
-    state: &RuntimeConfigLease,
+    fastctx: bool,
+    olem: Option<&olem::Runtime>,
 ) -> Result<Option<String>> {
-    if state.fastctx_command.is_some() {
+    let mut guidance = Vec::new();
+    if fastctx {
         rebuild_constraint_file(
             &constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE),
             CODEY_FASTCTX_GUIDANCE,
         )?;
-        Ok(Some(CODEY_FASTCTX_GUIDANCE.to_string()))
-    } else {
-        Ok(None)
+        guidance.push(CODEY_FASTCTX_GUIDANCE.to_owned());
     }
+    if let Some(runtime) = olem {
+        guidance.push(runtime.guidance());
+    }
+    Ok((!guidance.is_empty()).then(|| guidance.join("\n\n")))
 }
 
 fn runtime_home_for_lease(state: &RuntimeConfigLease) -> PathBuf {
@@ -2078,7 +2140,13 @@ fn restore_runtime_hooks_file(home: &Path, state: &RuntimeConfigLease) -> Result
         return Ok(());
     }
     let hooks_path = home.join("hooks.json");
-    let Some(current) = read_optional(&hooks_path)? else {
+    let olem_binary = state.olem.as_ref().and_then(olem::Runtime::hooks);
+    let current = if olem_binary.is_some() {
+        olem::project_file(&hooks_path)?
+    } else {
+        read_optional(&hooks_path)?
+    };
+    let Some(current) = current else {
         return Ok(());
     };
     let applied = fs::read(state.backup_dir.join(APPLIED_HOOKS_JSON_FILE))
@@ -2107,12 +2175,30 @@ fn restore_runtime_hooks_file(home: &Path, state: &RuntimeConfigLease) -> Result
         .get_mut("hooks")
         .and_then(serde_json::Value::as_object_mut)
     {
+        // 只清理由本次撤销变空的事件，保留用户原有或运行期间新建的空数组。
+        let original_document = original
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok());
+        let empty_events: Vec<_> = hooks
+            .iter()
+            .filter(|(_, groups)| groups.as_array().is_some_and(Vec::is_empty))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if let Some(binary) = olem_binary {
+            olem::remove_hooks(hooks, binary);
+        }
         for groups in hooks.values_mut() {
             if let Some(groups) = groups.as_array_mut() {
                 groups.retain(|group| !json_hook_group_is_codey_owned(group));
             }
         }
-        hooks.retain(|_, groups| !groups.as_array().is_some_and(Vec::is_empty));
+        hooks.retain(|name, groups| {
+            !groups.as_array().is_some_and(Vec::is_empty)
+                || empty_events.contains(name)
+                || original_document
+                    .as_ref()
+                    .is_some_and(|doc| doc["hooks"].get(name).is_some())
+        });
         if hooks.is_empty() && !state.original_hooks_file_exists {
             root.remove("hooks");
         }
@@ -2206,6 +2292,7 @@ fn test_runtime_router_endpoint() -> &'static RuntimeRouterEndpoint {
     ENDPOINT.get_or_init(|| RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".to_string(),
         token: "test-router-token".to_string(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: false,
@@ -2446,6 +2533,7 @@ fn build_runtime_hooks_file(
     fastctx_commands: Option<&crate::subagent_gate::HookCommands>,
     combined_commands: Option<&crate::subagent_gate::HookCommands>,
     scope_guard_commands: Option<&crate::subagent_gate::HookCommands>,
+    olem_binary: Option<&Path>,
 ) -> Result<RuntimeHooksFile> {
     let mut root = match existing {
         Some(existing) => serde_json::from_slice::<serde_json::Value>(existing)
@@ -2485,6 +2573,12 @@ fn build_runtime_hooks_file(
     }
     if let Some(scope_guard_commands) = scope_guard_commands {
         hook_plans.push((&SCOPE_GUARD_HOOKS[..], scope_guard_commands));
+    }
+    let olem_hooks = olem_binary.map(olem::hook_commands);
+    if let Some(olem_hooks) = &olem_hooks {
+        for (spec, commands) in olem_hooks {
+            hook_plans.push((std::slice::from_ref(spec), commands));
+        }
     }
     let mut trust_entries =
         Vec::with_capacity(hook_plans.iter().map(|(specs, _)| specs.len()).sum());
@@ -2565,6 +2659,7 @@ fn build_isolated_runtime_overrides(
     effective: &DocumentMut,
     runtime_agents: &[RuntimeAgentRegistration],
     fastctx_namespace: Option<&str>,
+    olem: Option<&olem::Runtime>,
     provider_id: Option<&str>,
     hook_trust_entries: &[RuntimeHookTrustEntry],
     scope_guard: bool,
@@ -2675,6 +2770,23 @@ fn build_isolated_runtime_overrides(
         );
     }
 
+    if olem.is_some() {
+        for field in [
+            "command",
+            "args",
+            "enabled_tools",
+            "startup_timeout_sec",
+            "tool_timeout_sec",
+        ] {
+            push_required_document_override(
+                &mut overrides,
+                effective,
+                &["mcp_servers", "olem", field],
+                &format!("mcp_servers.olem.{field}"),
+            )?;
+        }
+    }
+    let has_tools = fastctx_namespace.is_some() || olem.is_some();
     if fastctx_namespace.is_some() {
         for (path, key) in [
             (
@@ -2728,6 +2840,14 @@ fn build_isolated_runtime_overrides(
         ] {
             push_required_document_override(&mut overrides, effective, path, key)?;
         }
+    }
+    if has_tools {
+        push_document_override(
+            &mut overrides,
+            effective,
+            &["features", "code_mode", "enabled"],
+            "features.code_mode.enabled",
+        )?;
         push_document_override(
             &mut overrides,
             effective,
@@ -2738,7 +2858,7 @@ fn build_isolated_runtime_overrides(
 
     // Keep the cleaned value authoritative over historical Codey guidance
     // that may still sit in the user's `developer_instructions`.
-    if fastctx_namespace.is_some() || !runtime_agents.is_empty() {
+    if has_tools || !runtime_agents.is_empty() {
         push_document_override(
             &mut overrides,
             effective,
@@ -2748,7 +2868,7 @@ fn build_isolated_runtime_overrides(
     }
 
     if !runtime_agents.is_empty() {
-        if fastctx_namespace.is_none() {
+        if !has_tools {
             push_document_override(
                 &mut overrides,
                 effective,
@@ -2817,7 +2937,7 @@ fn build_isolated_runtime_overrides(
         ] {
             push_required_document_override(&mut overrides, effective, path, key)?;
         }
-        if fastctx_namespace.is_some() {
+        if has_tools {
             push_required_document_override(
                 &mut overrides,
                 effective,
@@ -2853,7 +2973,8 @@ fn build_isolated_runtime_overrides(
             usize::from(fastctx_namespace.is_some())
         } else {
             SUBAGENT_GATE_HOOKS.len()
-        } + usize::from(scope_guard) * SCOPE_GUARD_HOOKS.len();
+        } + usize::from(scope_guard) * SCOPE_GUARD_HOOKS.len()
+            + usize::from(olem.and_then(olem::Runtime::hooks).is_some()) * olem::HOOK_COUNT;
         anyhow::ensure!(
             hook_trust_entries.len() == expected_hook_count,
             "Codey Hook 信任项不完整"
@@ -3224,7 +3345,7 @@ pub(crate) fn runtime_model_catalog_path(
     home: &Path,
     use_codey_catalog: bool,
     contexts: Option<&BTreeMap<String, crate::config::ModelContextConfig>>,
-    required_models: &[String],
+    required_models: &crate::model_catalog::RequiredCatalogModels,
 ) -> Result<Option<PathBuf>> {
     let config_path = home.join("config.toml");
     let source = read_optional(&config_path)?.unwrap_or_default();
@@ -3232,6 +3353,7 @@ pub(crate) fn runtime_model_catalog_path(
     let mut document = parse_document(&source)?;
     let desired = use_codey_catalog.then(|| home.join(crate::model_catalog::relative_path()));
     update_model_catalog_reference(&mut document, &config_path, desired.as_deref());
+    let no_requirements = Default::default();
     resolved_runtime_model_catalog_path(
         &document,
         home,
@@ -3239,7 +3361,7 @@ pub(crate) fn runtime_model_catalog_path(
         if use_codey_catalog {
             required_models
         } else {
-            &[]
+            &no_requirements
         },
     )
 }
@@ -3248,14 +3370,14 @@ fn resolved_runtime_model_catalog_path(
     document: &DocumentMut,
     home: &Path,
     contexts: Option<&BTreeMap<String, crate::config::ModelContextConfig>>,
-    required_models: &[String],
+    required_models: &crate::model_catalog::RequiredCatalogModels,
 ) -> Result<Option<PathBuf>> {
     let Some(source) = resolved_model_catalog_path(document, home) else {
         return Ok(None);
     };
     let empty = BTreeMap::new();
     let contexts = contexts.unwrap_or(&empty);
-    if contexts.is_empty() && required_models.is_empty() {
+    if contexts.is_empty() && required_models.models.is_empty() {
         return Ok(Some(source));
     }
     if is_codey_owned_model_catalog_path(&source.to_string_lossy(), &home.join("config.toml")) {
@@ -3270,9 +3392,9 @@ pub(crate) fn runtime_required_catalog_models(
     config: &crate::config::CodeyConfig,
     home: &Path,
     use_codey_catalog: bool,
-) -> Vec<String> {
+) -> crate::model_catalog::RequiredCatalogModels {
     if !config.local_router_enabled || !use_codey_catalog {
-        return Vec::new();
+        return Default::default();
     }
     let (_, mut required) = config.runtime_catalog_models();
     let official = config
@@ -3281,45 +3403,49 @@ pub(crate) fn runtime_required_catalog_models(
         .filter(|target| target.official)
         .map(|target| crate::model_id::key(&config.runtime_catalog_id_for_target(&target)))
         .collect::<std::collections::HashSet<_>>();
-    if official.is_empty() {
-        return required;
+    if !official.is_empty() {
+        let available = fs::read(home.join(crate::model_catalog::relative_path()))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|catalog| {
+                catalog
+                    .get("models")
+                    .and_then(serde_json::Value::as_array)
+                    .or_else(|| catalog.as_array())
+                    .map(|models| {
+                        models
+                            .iter()
+                            .filter_map(|model| {
+                                model.get("slug").and_then(serde_json::Value::as_str)
+                            })
+                            .map(crate::model_id::key)
+                            .collect::<std::collections::HashSet<_>>()
+                    })
+            });
+        if let Some(available) = available {
+            required.retain(|model| {
+                let key = crate::model_id::key(model);
+                !official.contains(&key) || available.contains(&key)
+            });
+        }
     }
-    let available = fs::read(home.join(crate::model_catalog::relative_path()))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|catalog| {
-            catalog
-                .get("models")
-                .and_then(serde_json::Value::as_array)
-                .or_else(|| catalog.as_array())
-                .map(|models| {
-                    models
-                        .iter()
-                        .filter_map(|model| model.get("slug").and_then(serde_json::Value::as_str))
-                        .map(crate::model_id::key)
-                        .collect::<std::collections::HashSet<_>>()
-                })
-        });
-    if let Some(available) = available {
-        required.retain(|model| {
-            let key = crate::model_id::key(model);
-            !official.contains(&key) || available.contains(&key)
-        });
+    crate::model_catalog::RequiredCatalogModels {
+        models: required,
+        speed_overrides: config.user_catalog_speed_overrides(),
     }
-    required
 }
 
 /// 用本次生成的 Codey 目录验证兼容副本，不写入副本或用户配置。
 pub(crate) fn validate_runtime_model_contexts(
     home: &Path,
     contexts: &BTreeMap<String, crate::config::ModelContextConfig>,
-    required_models: &[String],
+    required_models: &crate::model_catalog::RequiredCatalogModels,
 ) -> Result<()> {
-    if contexts.is_empty() && required_models.is_empty() {
+    if contexts.is_empty() && required_models.models.is_empty() {
         return Ok(());
     }
     // 关闭 Codey 目录选择后，只会剩下用户自定义的目录引用。
-    if let Some(source) = runtime_model_catalog_path(home, false, None, &[])? {
+    if let Some(source) = runtime_model_catalog_path(home, false, None, &Default::default())? {
         crate::model_catalog::render_context_catalog_overlay(
             home,
             &source,

@@ -192,7 +192,7 @@ async fn delivery_wait_accepts_progress_across_slow_durable_commits() {
 #[tokio::test(start_paused = true)]
 async fn delivery_wait_bounds_a_stuck_storage_read() {
     let started = tokio::time::Instant::now();
-    let result = wait_for_delivery_states(1, || std::future::pending()).await;
+    let result = wait_for_delivery_states(1, std::future::pending).await;
     assert_eq!(result.unwrap_err(), "delivery state read timed out");
     assert_eq!(started.elapsed(), Duration::from_secs(10));
 }

@@ -23,53 +23,8 @@ impl BudgetedWebSocketMessage {
     }
 }
 
-/// 返回序列化正文所需字节数的保守下界。字符串转义只会增加输出，
-/// 达到门槛的正文可以安全交给阻塞路径。
-fn json_value_reaches_serialized_threshold(value: &Value, threshold: usize) -> bool {
-    fn add_raw(bytes: &mut usize, added: usize, threshold: usize) -> bool {
-        *bytes = bytes.saturating_add(added);
-        *bytes >= threshold
-    }
-
-    fn add(value: &Value, bytes: &mut usize, threshold: usize) -> bool {
-        let added = match value {
-            Value::Null | Value::Bool(_) => 4,
-            Value::Number(number) => number.to_string().len(),
-            Value::String(text) => text.len().saturating_add(2),
-            Value::Array(items) => {
-                // 括号和逗号始终输出；其他值由递归分支计入。
-                let structural = 2_usize.saturating_add(items.len().saturating_sub(1));
-                return add_raw(bytes, structural, threshold)
-                    || items.iter().any(|item| add(item, bytes, threshold));
-            }
-            Value::Object(object) => {
-                // 字符串值由递归分支计入；这里只累加键、引号、冒号和逗号。
-                let structural = 2_usize
-                    .saturating_add(3_usize.saturating_mul(object.len()))
-                    .saturating_add(object.len().saturating_sub(1));
-                if add_raw(bytes, structural, threshold) {
-                    return true;
-                }
-                for (key, value) in object {
-                    if add_raw(bytes, key.len(), threshold) || add(value, bytes, threshold) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        };
-        add_raw(bytes, added, threshold)
-    }
-
-    let mut bytes = 0;
-    add(value, &mut bytes, threshold)
-}
-
 fn should_offload_responses_json_parse(body: &[u8]) -> bool {
-    body.len() >= REQUEST_JSON_OFFLOAD_BYTES
-        && tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        })
+    body.len() >= REQUEST_JSON_OFFLOAD_BYTES && is_multi_thread_runtime()
 }
 
 fn parse_responses_json_fallback(body: &[u8]) -> serde_json::Result<Value> {
@@ -84,9 +39,7 @@ fn parse_responses_json_fallback(body: &[u8]) -> serde_json::Result<Value> {
 /// 外层任务因中断取消时，同步段退出后正文和预算许可照常返回 HTTP 回退。
 fn serialize_responses_websocket_request(body: &Value) -> serde_json::Result<String> {
     if json_value_reaches_serialized_threshold(body, REQUEST_JSON_OFFLOAD_BYTES)
-        && tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        })
+        && is_multi_thread_runtime()
     {
         tokio::task::block_in_place(|| serde_json::to_string(body))
     } else {
@@ -430,7 +383,8 @@ impl WebSocketResponsesDownstream {
             if !self.pending_messages.is_empty()
                 && self.upstream.as_ref().is_none_or(|upstream| {
                     upstream.liveness.heartbeat_sent_at.is_none()
-                        && upstream.liveness.maintenance_deadline() > Instant::now()
+                        && upstream.liveness.maintenance_deadline()
+                            > tokio::time::Instant::now().into_std()
                 })
             {
                 return Ok(self.pending_messages.pop_front());
@@ -450,6 +404,8 @@ impl WebSocketResponsesDownstream {
                 continue;
             };
             let maintenance_deadline = upstream.liveness.maintenance_deadline();
+            let entered_monotonic = std::time::Instant::now();
+            let entered_wall = std::time::SystemTime::now();
             let event = {
                 let downstream_socket = &mut self.socket;
                 let upstream_socket = &mut self
@@ -472,6 +428,21 @@ impl WebSocketResponsesDownstream {
                     message = downstream_socket.next(), if self.pending_messages.is_empty() => IdleWebSocketEvent::Downstream(message),
                 }
             };
+            let wake_clock_jumped = entered_wall.elapsed().unwrap_or_default()
+                > entered_monotonic
+                    .elapsed()
+                    .saturating_add(Duration::from_secs(15));
+            if wake_clock_jumped {
+                // 系统休眠/唤醒后 NAT 映射可能已失效，先丢弃缓存上游连接，
+                // 避免新请求踩中半开套接字或在不完整状态下做 Ping。
+                self.upstream.take();
+                if matches!(
+                    event,
+                    IdleWebSocketEvent::MaintainUpstream | IdleWebSocketEvent::Upstream(_)
+                ) {
+                    continue;
+                }
+            }
 
             match event {
                 IdleWebSocketEvent::Evicted => {
@@ -513,7 +484,7 @@ impl WebSocketResponsesDownstream {
                             .as_mut()
                             .expect("cached upstream must exist after Pong write")
                             .liveness
-                            .record_activity(Instant::now()),
+                            .record_activity(tokio::time::Instant::now().into_std()),
                         Ok(Err(_)) | Err(_) => {
                             self.upstream.take();
                         }
@@ -524,7 +495,7 @@ impl WebSocketResponsesDownstream {
                         .as_mut()
                         .expect("cached upstream must exist after Pong read")
                         .liveness
-                        .record_pong(Instant::now());
+                        .record_pong(tokio::time::Instant::now().into_std());
                 }
                 IdleWebSocketEvent::Upstream(Some(Ok(_)))
                 | IdleWebSocketEvent::Upstream(Some(Err(_)))
@@ -535,7 +506,7 @@ impl WebSocketResponsesDownstream {
                     self.upstream.take();
                 }
                 IdleWebSocketEvent::MaintainUpstream => {
-                    let now = Instant::now();
+                    let now = tokio::time::Instant::now().into_std();
                     let action = self
                         .upstream
                         .as_ref()
@@ -578,23 +549,31 @@ impl WebSocketResponsesDownstream {
         evict: &mut oneshot::Receiver<()>,
         idle_deadline: tokio::time::Instant,
     ) -> Result<Option<WebSocketMessage>> {
-        // 合成 previous_response_id 只存在这条 socket 的历史里，空闲超时不能
-        // 关掉它，否则 Codex 复用连接时会丢掉续接。连接数超出上限时另有回收。
+        // 合成 previous_response_id 存在这条 socket 的历史里，给有状态连接保留与
+        // NATIVE_HISTORY_TTL 一致的 30 分钟空闲上限，防止空闲连接永久占死并发与内存许可。
         let stateful = self.adapted_history.last.is_some() || self.native_history.has_history();
+        let effective_deadline = if stateful {
+            tokio::time::Instant::now() + Duration::from_secs(30 * 60)
+        } else {
+            idle_deadline
+        };
         let outcome = {
             let read = self.socket.next();
             tokio::pin!(read);
-            let idle = tokio::time::sleep_until(idle_deadline);
+            let idle = tokio::time::sleep_until(effective_deadline);
             tokio::pin!(idle);
             tokio::select! {
                 biased;
                 _ = &mut *evict => IdleDownstreamWait::Evicted,
                 message = &mut read => IdleDownstreamWait::Message(message),
-                _ = &mut idle, if !stateful => IdleDownstreamWait::TimedOut,
+                _ = &mut idle => IdleDownstreamWait::TimedOut,
             }
         };
         match outcome {
-            IdleDownstreamWait::Evicted => Ok(None),
+            IdleDownstreamWait::Evicted => {
+                let _ = self.close(None).await;
+                Ok(None)
+            }
             IdleDownstreamWait::Message(message) => idle_downstream_message(message),
             IdleDownstreamWait::TimedOut => {
                 let _ = self.close(None).await;
@@ -640,7 +619,51 @@ impl WebSocketResponsesDownstream {
             .proxy_upstream_websocket_impl(route, headers, body, discard_opaque_reasoning, probe)
             .await;
         self.interrupt_forwarding = false;
+        if let Ok(UpstreamWebSocketAttempt::UseHttp(reason)) = &result {
+            let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
+                "local_router.ws_fallback_http",
+                json!({
+                    "routeId": route.provider_id.as_str(),
+                    "routeName": route.route_name.as_str(),
+                    "upstreamAuthority": route.upstream_authority.as_str(),
+                    "reason": reason,
+                    "requestId": current_router_request_id(),
+                }),
+            );
+        }
         result
+    }
+
+    async fn forward_pending_interrupt(
+        &mut self,
+        upstream: &mut CachedUpstreamWebSocket,
+        backoff_key: &UpstreamWebSocketBackoffKey,
+    ) -> Result<()> {
+        let interrupt = self
+            .take_response_interrupt()
+            .context("Responses WebSocket 缺少待发送的中断事件")?;
+        let message = serde_json::to_string(
+            interrupt
+                .body()
+                .expect("admitted interrupt must contain JSON"),
+        )
+        .context("序列化 Responses WebSocket 中断事件失败")?;
+        match tokio::time::timeout(
+            DOWNSTREAM_WRITE_TIMEOUT,
+            upstream.socket.send(WebSocketMessage::Text(message.into())),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                record_upstream_websocket_failure(&self.websocket_backoffs, backoff_key);
+                Err(error).context("发送 Responses WebSocket 中断事件失败")
+            }
+            Err(_) => {
+                record_upstream_websocket_failure(&self.websocket_backoffs, backoff_key);
+                anyhow::bail!("发送 Responses WebSocket 中断事件超时")
+            }
+        }
     }
 
     async fn proxy_upstream_websocket_impl(
@@ -661,7 +684,7 @@ impl WebSocketResponsesDownstream {
             .upstream_websocket_url
             .as_ref()
             .map_err(|error| anyhow::anyhow!(error.clone()))?;
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let previous_response_id = responses_previous_response_id(body);
         let previous_response_key: Option<[u8; 32]> =
             previous_response_id.map(|id| Sha256::digest(id.as_bytes()).into());
@@ -724,9 +747,19 @@ impl WebSocketResponsesDownstream {
                     "websocket_history_unavailable",
                 ));
             }
+            if previous_response_key.is_some()
+                && responses_previous_response_id(body).is_none()
+                && let Some(probe) = probe
+            {
+                probe.mark_history_expanded();
+            }
             self.upstream.take();
         }
         normalize_native_responses_context(body, discard_opaque_reasoning);
+        if !route.official_account && !is_compaction_request(body, ResponsesRequestKind::Create) {
+            // 断线后从历史恢复出的压缩项也可能改变工具声明的生效范围。
+            rehydrate_native_tool_manifest(body);
+        }
         if route.official_account {
             sanitize_official_upstream_history(body);
         }
@@ -768,7 +801,9 @@ impl WebSocketResponsesDownstream {
                     auth_identity,
                     response_ids: VecDeque::new(),
                     config_identity: route.websocket_config,
-                    liveness: UpstreamWebSocketLiveness::new(Instant::now()),
+                    liveness: UpstreamWebSocketLiveness::new(
+                        tokio::time::Instant::now().into_std(),
+                    ),
                     socket,
                 },
                 Err(error) => {
@@ -795,11 +830,18 @@ impl WebSocketResponsesDownstream {
                             "websocket_endpoint_unsupported",
                         ));
                     }
-                    let (failure_count, backoff_duration) = self
-                        .websocket_backoffs
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .record_failure(backoff_key.clone(), Instant::now());
+                    let connect_timeout = upstream_websocket_connect_timed_out(&error);
+                    let (failure_count, backoff_duration) = {
+                        let mut backoffs = self
+                            .websocket_backoffs
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if connect_timeout {
+                            backoffs.record_handshake_timeout(backoff_key.clone(), Instant::now())
+                        } else {
+                            backoffs.record_failure(backoff_key.clone(), Instant::now())
+                        }
+                    };
                     record_router_failure_nonblocking(
                         "local_router_upstream_websocket_degraded",
                         "connect_responses_websocket",
@@ -809,14 +851,17 @@ impl WebSocketResponsesDownstream {
                             "routeName": route.route_name.as_str(),
                             "upstream": route.upstream_authority.as_str(),
                             "fallback": "http_sse",
+                            "connectTimeout": connect_timeout,
                             "failureCount": failure_count,
                             "backoffSeconds": backoff_duration.as_secs(),
                             "requestId": current_router_request_id(),
                         }),
                     );
-                    return Ok(UpstreamWebSocketAttempt::UseHttp(
-                        "websocket_connect_failed",
-                    ));
+                    return Ok(UpstreamWebSocketAttempt::UseHttp(if connect_timeout {
+                        "websocket_connect_timeout"
+                    } else {
+                        "websocket_connect_failed"
+                    }));
                 }
             }
         };
@@ -842,8 +887,9 @@ impl WebSocketResponsesDownstream {
         let message = serialize_responses_websocket_request(body)
             .context("序列化 Responses WebSocket 上游请求失败")?;
 
-        // 发送后通常不能重放。唯一例外是首事件明确拒绝持久化续接且没有执行迹象，
-        // 此时仍须验证完整历史，才能通过 HTTP 继续当前请求。
+        // 仅在首个业务事件前明确拒收大帧或续接且没有执行迹象时允许回退。
+        let message_bytes = message.len();
+        let progress = Arc::new(crate::route_request_log::UploadProgress::default());
         if let Some(probe) = probe {
             probe.record_upstream_body(RequestBodySummary::from_responses_body(
                 body,
@@ -857,6 +903,7 @@ impl WebSocketResponsesDownstream {
                         UpstreamTransport::WebSocket,
                         crate::route_request_log::AttemptTrigger::Initial,
                     );
+                    probe.track_upload(message_bytes, message_bytes, false, Arc::clone(&progress));
                 }
                 upstream
                     .socket
@@ -866,11 +913,27 @@ impl WebSocketResponsesDownstream {
             .await?
         {
             Ok(Ok(())) => {
+                progress.submitted(message_bytes);
                 if let Some(probe) = probe {
                     probe.mark_attempt_phase(crate::route_request_log::AttemptPhase::ResponseBody);
                 }
             }
             Ok(Err(error)) => {
+                if websocket_error_is_message_too_big(&error) {
+                    restore_http_request_fields(body, http_stream, http_background, http_type);
+                    if let Some(probe) = probe {
+                        probe.mark_upstream_error_summary(
+                            "Responses WebSocket 单帧超过大小限制 (1009)",
+                        );
+                        probe.finish_upstream_attempt(
+                            crate::route_request_log::AttemptOutcome::Failed,
+                            crate::route_request_log::AttemptPhase::Send,
+                        );
+                    }
+                    return Ok(UpstreamWebSocketAttempt::UseHttp(
+                        "websocket_message_too_big",
+                    ));
+                }
                 if let Some(probe) = probe {
                     probe.finish_upstream_attempt(
                         crate::route_request_log::AttemptOutcome::Failed,
@@ -894,7 +957,12 @@ impl WebSocketResponsesDownstream {
 
         let mut produced_response_id = None;
         let response_deadline = tokio::time::Instant::now() + UPSTREAM_RESPONSE_TIMEOUT;
+        let mut read_idle_deadline = tokio::time::Instant::now() + UPSTREAM_READ_IDLE_TIMEOUT;
         let mut response_bytes = 0_usize;
+        let mut saw_upstream_event = false;
+        let mut http_stream = http_stream;
+        let mut http_background = http_background;
+        let mut http_type = http_type;
         loop {
             if tokio::time::Instant::now() >= response_deadline {
                 if let Some(probe) = probe {
@@ -906,72 +974,109 @@ impl WebSocketResponsesDownstream {
                 return Err(anyhow::Error::new(UpstreamResponseDeadline));
             }
             let next = loop {
+                let maintenance_deadline =
+                    tokio::time::Instant::from_std(upstream.liveness.maintenance_deadline());
+                let step_deadline = std::cmp::min(
+                    std::cmp::min(response_deadline, read_idle_deadline),
+                    maintenance_deadline,
+                );
                 let waited = self
                     .wait_for_upstream(tokio::time::timeout_at(
-                        std::cmp::min(
-                            response_deadline,
-                            tokio::time::Instant::now() + UPSTREAM_READ_IDLE_TIMEOUT,
-                        ),
+                        step_deadline,
                         upstream.socket.next(),
                     ))
                     .await;
                 let next = match waited {
                     Ok(Ok(next)) => next,
                     Ok(Err(_)) => {
-                        if let Some(probe) = probe {
-                            probe.finish_upstream_attempt(
-                                crate::route_request_log::AttemptOutcome::TimedOut,
-                                crate::route_request_log::AttemptPhase::ResponseBody,
-                            );
-                        }
-                        // 等待上限取总期限与空闲期限的较小值；总期限耗尽不代表线路
-                        // 不支持 WebSocket，和帧间检查一样不记退避。
-                        if tokio::time::Instant::now() >= response_deadline {
+                        let tokio_now = tokio::time::Instant::now();
+                        // 等待上限取总期限、空闲期限与心跳探活期限的较小值；总期限
+                        // 耗尽不代表线路不支持 WebSocket，和帧间检查一样不记退避。
+                        if tokio_now >= response_deadline {
+                            if let Some(probe) = probe {
+                                probe.finish_upstream_attempt(
+                                    crate::route_request_log::AttemptOutcome::TimedOut,
+                                    crate::route_request_log::AttemptPhase::ResponseBody,
+                                );
+                            }
                             return Err(anyhow::Error::new(UpstreamResponseDeadline));
                         }
-                        record_upstream_websocket_failure(&self.websocket_backoffs, &backoff_key);
-                        return Err(anyhow::Error::new(UpstreamReadIdleTimeout {
-                            operation: "读取 Responses WebSocket 上游事件",
-                        }));
+                        let std_now = tokio_now.into_std();
+                        let action = upstream.liveness.maintenance_action(std_now);
+                        if tokio_now >= read_idle_deadline
+                            || action == UpstreamWebSocketMaintenanceAction::Drop
+                        {
+                            if let Some(probe) = probe {
+                                probe.finish_upstream_attempt(
+                                    crate::route_request_log::AttemptOutcome::TimedOut,
+                                    crate::route_request_log::AttemptPhase::ResponseBody,
+                                );
+                            }
+                            record_upstream_websocket_failure(
+                                &self.websocket_backoffs,
+                                &backoff_key,
+                            );
+                            return Err(anyhow::Error::new(UpstreamReadIdleTimeout {
+                                operation: "读取 Responses WebSocket 上游事件",
+                            }));
+                        }
+                        if action == UpstreamWebSocketMaintenanceAction::SendPing {
+                            match self
+                                .wait_for_upstream(tokio::time::timeout(
+                                    UPSTREAM_WEBSOCKET_PONG_TIMEOUT,
+                                    upstream
+                                        .socket
+                                        .send(WebSocketMessage::Ping(Default::default())),
+                                ))
+                                .await
+                            {
+                                Ok(Ok(Ok(()))) => {
+                                    upstream.liveness.record_heartbeat_sent(
+                                        tokio::time::Instant::now().into_std(),
+                                    );
+                                    continue;
+                                }
+                                Ok(Ok(Err(_)) | Err(_)) => {
+                                    if let Some(probe) = probe {
+                                        probe.finish_upstream_attempt(
+                                            crate::route_request_log::AttemptOutcome::TimedOut,
+                                            crate::route_request_log::AttemptPhase::ResponseBody,
+                                        );
+                                    }
+                                    record_upstream_websocket_failure(
+                                        &self.websocket_backoffs,
+                                        &backoff_key,
+                                    );
+                                    return Err(anyhow::Error::new(UpstreamReadIdleTimeout {
+                                        operation: "发送 Responses WebSocket 上游心跳 Ping",
+                                    }));
+                                }
+                                Err(error)
+                                    if error
+                                        .downcast_ref::<DownstreamResponseInterrupt>()
+                                        .is_some() =>
+                                {
+                                    can_recover_persisted_context = false;
+                                    can_retry_rejected_reasoning = false;
+                                    self.forward_pending_interrupt(&mut upstream, &backoff_key)
+                                        .await?;
+                                    continue;
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        continue;
                     }
                     Err(error)
                         if error
                             .downcast_ref::<DownstreamResponseInterrupt>()
                             .is_some() =>
                     {
-                        let interrupt = self
-                            .take_response_interrupt()
-                            .context("Responses WebSocket 缺少待发送的中断事件")?;
-                        let message = serde_json::to_string(
-                            interrupt
-                                .body()
-                                .expect("admitted interrupt must contain JSON"),
-                        )
-                        .context("序列化 Responses WebSocket 中断事件失败")?;
                         can_recover_persisted_context = false;
                         can_retry_rejected_reasoning = false;
-                        match tokio::time::timeout(
-                            DOWNSTREAM_WRITE_TIMEOUT,
-                            upstream.socket.send(WebSocketMessage::Text(message.into())),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => continue,
-                            Ok(Err(error)) => {
-                                record_upstream_websocket_failure(
-                                    &self.websocket_backoffs,
-                                    &backoff_key,
-                                );
-                                return Err(error).context("发送 Responses WebSocket 中断事件失败");
-                            }
-                            Err(_) => {
-                                record_upstream_websocket_failure(
-                                    &self.websocket_backoffs,
-                                    &backoff_key,
-                                );
-                                anyhow::bail!("发送 Responses WebSocket 中断事件超时");
-                            }
-                        }
+                        self.forward_pending_interrupt(&mut upstream, &backoff_key)
+                            .await?;
+                        continue;
                     }
                     Err(error) => return Err(error),
                 };
@@ -984,12 +1089,14 @@ impl WebSocketResponsesDownstream {
             let message = match message {
                 Ok(message) => message,
                 Err(error) => {
+                    // 接收端超限不代表上游拒收请求，结果未知时禁止重新上传。
                     record_upstream_websocket_failure(&self.websocket_backoffs, &backoff_key);
                     return Err(error).context("读取 Responses WebSocket 上游事件失败");
                 }
             };
             match message {
                 WebSocketMessage::Text(text) => {
+                    saw_upstream_event = true;
                     response_bytes = response_bytes.saturating_add(text.len());
                     if response_bytes > MAX_UPSTREAM_RESPONSE_BYTES {
                         anyhow::bail!("上游响应累计大小超过 Codey 安全上限");
@@ -999,7 +1106,56 @@ impl WebSocketResponsesDownstream {
                     {
                         probe.mark_first_upstream_data(FirstByteSource::UpstreamWebSocketEvent);
                     }
-                    upstream.liveness.record_activity(Instant::now());
+                    upstream
+                        .liveness
+                        .record_activity(tokio::time::Instant::now().into_std());
+                    read_idle_deadline = tokio::time::Instant::now() + UPSTREAM_READ_IDLE_TIMEOUT;
+                    if let Ok(fast) = serde_json::from_str::<WsDeltaFastFrame<'_>>(text.as_str())
+                        && let Some(event_type) = fast.event_type.as_deref()
+                        && is_ws_passthrough_delta_event(event_type)
+                        && fast.response.is_none()
+                        && fast.error.is_none()
+                        && fast.usage.is_none()
+                        && fast.service_tier.is_none()
+                        && fast.model.is_none()
+                        && fast.message.is_none()
+                        && fast.item.is_none()
+                        && !(self.steering.controls_sent && fast.sequence_number.is_some())
+                        && (collaboration_alias.is_none()
+                            || memchr::memmem::find(text.as_bytes(), b"\"function_call\"")
+                                .is_none())
+                    {
+                        can_recover_persisted_context = false;
+                        can_retry_rejected_reasoning = false;
+                        if let Some(probe) = probe
+                            && probe.tracks_live_output()
+                        {
+                            let delta_text: Option<Cow<'_, str>> = fast
+                                .delta
+                                .and_then(|raw| serde_json::from_str(raw.get()).ok());
+                            probe.observe_delta_event(event_type, delta_text.as_deref());
+                        }
+                        if let Some(sequence) = fast.sequence_number {
+                            self.steering.observe_sequence(sequence);
+                        }
+                        let has_user_content = responses_event_type_has_user_content(event_type)
+                            && fast.delta.is_some_and(raw_delta_has_content);
+                        let inject_stream_id = self
+                            .stream_id
+                            .as_deref()
+                            .filter(|_| fast.stream_id.is_none());
+                        if let Some(stream_id) = inject_stream_id {
+                            let encoded =
+                                append_stream_id_to_json_object(text.as_str(), stream_id)?;
+                            self.write_text(encoded).await?;
+                        } else {
+                            self.write_text(text).await?;
+                        }
+                        if has_user_content && let Some(probe) = probe {
+                            probe.mark_first_downstream_content();
+                        }
+                        continue;
+                    }
                     let (single_event, events, raw_json_text) =
                         match serde_json::from_str::<Value>(text.as_str()) {
                             Ok(event) => (Some(event), Vec::new(), Some(text)),
@@ -1036,18 +1192,12 @@ impl WebSocketResponsesDownstream {
                                 route.official_account || route.supports_remote_compaction,
                             ) {
                                 self.native_history.mark_continuation_rejected();
-                                let object =
-                                    body.as_object_mut().expect("validated request object");
-                                for (name, value) in [
-                                    ("stream", http_stream),
-                                    ("background", http_background),
-                                    ("type", http_type),
-                                ] {
-                                    object.remove(name);
-                                    if let Some(value) = value {
-                                        object.insert(name.into(), value);
-                                    }
-                                }
+                                restore_http_request_fields(
+                                    body,
+                                    http_stream.take(),
+                                    http_background.take(),
+                                    http_type.take(),
+                                );
                                 if let Some(probe) = probe {
                                     probe.mark_upstream_error_summary(&redact_upstream_error_text(
                                         &event.to_string(),
@@ -1076,18 +1226,12 @@ impl WebSocketResponsesDownstream {
                                 && persisted_rejection_has_no_execution(&event)
                                 && strip_rejected_reasoning_items(body)
                             {
-                                let object =
-                                    body.as_object_mut().expect("validated request object");
-                                for (name, value) in [
-                                    ("stream", http_stream),
-                                    ("background", http_background),
-                                    ("type", http_type),
-                                ] {
-                                    object.remove(name);
-                                    if let Some(value) = value {
-                                        object.insert(name.into(), value);
-                                    }
-                                }
+                                restore_http_request_fields(
+                                    body,
+                                    http_stream.take(),
+                                    http_background.take(),
+                                    http_type.take(),
+                                );
                                 if let Some(probe) = probe {
                                     probe.mark_upstream_error_summary(&redact_upstream_error_text(
                                         &event.to_string(),
@@ -1158,7 +1302,13 @@ impl WebSocketResponsesDownstream {
                             // WebSocket frames must be normalized to bare JSON
                             // before they are sent to Codex.
                             self.terminal_started |= terminal;
-                            self.native_history.observe(&event);
+                            if self.native_history.observe(&event)
+                                && !event["response"]["id"]
+                                    .as_str()
+                                    .is_some_and(is_codey_synthetic_response_id)
+                            {
+                                self.adapted_history.clear_all();
+                            }
                             let renumbered = self.steering.sequence_response_event(&mut event);
                             self.steering.observe(&event);
                             if renumbered {
@@ -1221,10 +1371,35 @@ impl WebSocketResponsesDownstream {
                             anyhow::bail!("回复 Responses WebSocket 上游 Ping 超时");
                         }
                     }
-                    upstream.liveness.record_activity(Instant::now());
+                    upstream
+                        .liveness
+                        .record_activity(tokio::time::Instant::now().into_std());
+                    read_idle_deadline = tokio::time::Instant::now() + UPSTREAM_READ_IDLE_TIMEOUT;
                 }
-                WebSocketMessage::Pong(_) => upstream.liveness.record_pong(Instant::now()),
-                WebSocketMessage::Close(_) => {
+                WebSocketMessage::Pong(_) => upstream
+                    .liveness
+                    .record_pong(tokio::time::Instant::now().into_std()),
+                WebSocketMessage::Close(frame) => {
+                    if !saw_upstream_event && websocket_close_is_message_too_big(frame.as_ref()) {
+                        restore_http_request_fields(
+                            body,
+                            http_stream.take(),
+                            http_background.take(),
+                            http_type.take(),
+                        );
+                        if let Some(probe) = probe {
+                            probe.mark_upstream_error_summary(
+                                "Responses WebSocket 上游返回 1009 (MessageTooBig)，当轮回退 HTTP SSE",
+                            );
+                            probe.finish_upstream_attempt(
+                                crate::route_request_log::AttemptOutcome::Failed,
+                                crate::route_request_log::AttemptPhase::ResponseBody,
+                            );
+                        }
+                        return Ok(UpstreamWebSocketAttempt::UseHttp(
+                            "websocket_message_too_big",
+                        ));
+                    }
                     record_upstream_websocket_failure(&self.websocket_backoffs, &backoff_key);
                     anyhow::bail!("Responses WebSocket 上游在终态事件前关闭连接");
                 }
@@ -1275,6 +1450,70 @@ pub(crate) fn encode_responses_websocket_event(
         }
         None => serde_json::to_string(event).context("序列化 Responses WebSocket 事件失败"),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct WsDeltaFastFrame<'a> {
+    #[serde(rename = "type", borrow)]
+    event_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    delta: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    stream_id: Option<&'a serde_json::value::RawValue>,
+    sequence_number: Option<u64>,
+    #[serde(borrow)]
+    response: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    usage: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    service_tier: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    model: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    message: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    item: Option<&'a serde_json::value::RawValue>,
+}
+
+fn is_ws_passthrough_delta_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta"
+    )
+}
+
+fn raw_delta_has_content(raw: &serde_json::value::RawValue) -> bool {
+    let bytes = raw.get().trim().as_bytes();
+    match bytes.first().copied() {
+        None | Some(b'n') => false,
+        Some(b'"') => bytes.len() > 2,
+        Some(b'[' | b'{') => bytes
+            .get(1..bytes.len().saturating_sub(1))
+            .is_some_and(|inner| !inner.iter().all(u8::is_ascii_whitespace)),
+        Some(_) => true,
+    }
+}
+
+fn append_stream_id_to_json_object(text: &str, stream_id: &str) -> Result<String> {
+    let trimmed = text.trim_end();
+    let prefix = trimmed
+        .strip_suffix('}')
+        .context("Responses WebSocket 事件必须是 JSON 对象")?;
+    let encoded_id =
+        serde_json::to_string(stream_id).context("序列化 Responses WebSocket stream_id 失败")?;
+    let mut output = String::with_capacity(prefix.len() + encoded_id.len() + 14);
+    output.push_str(prefix);
+    output.push_str(",\"stream_id\":");
+    output.push_str(&encoded_id);
+    output.push('}');
+    Ok(output)
 }
 
 #[derive(serde::Serialize)]
@@ -1433,12 +1672,7 @@ pub(crate) fn upstream_websocket_request(
         .into_client_request()
         .context("创建 Responses WebSocket 上游握手请求失败")?;
     for (name, value) in headers {
-        if is_hop_by_hop_header(name.as_str())
-            || name
-                .as_str()
-                .to_ascii_lowercase()
-                .starts_with("sec-websocket-")
-        {
+        if is_hop_by_hop_header(name.as_str()) || name.as_str().starts_with("sec-websocket-") {
             continue;
         }
         request.headers_mut().insert(name.clone(), value.clone());
@@ -1472,7 +1706,7 @@ pub(crate) async fn connect_upstream_responses_websocket(
     probe: Option<&RouteRequestLogProbe>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
     let request = upstream_websocket_request(url, headers)?;
-    if let Some(probe) = probe {
+    if let Some(probe) = probe.filter(|probe| probe.records_diagnostics()) {
         probe.set_upstream_request_headers(&super::responses::format_upstream_headers(
             request.headers(),
         ));
@@ -1496,12 +1730,59 @@ pub(crate) async fn connect_upstream_responses_websocket(
     .await
     .context("连接 Responses WebSocket 上游超时")?
     .context("连接 Responses WebSocket 上游失败")?;
-    if let Some(probe) = probe {
+    let tcp_stream = match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => Some(stream),
+        MaybeTlsStream::Rustls(stream) => Some(stream.get_ref().0),
+        _ => None,
+    };
+    if let Some(stream) = tcp_stream {
+        let _ = stream.set_nodelay(true);
+        enable_downstream_keepalive(stream);
+    }
+    if let Some(probe) = probe.filter(|probe| probe.records_diagnostics()) {
         probe.set_upstream_response_headers(&super::responses::format_upstream_response_headers(
             response.headers(),
         ));
     }
     Ok(socket)
+}
+
+fn restore_http_request_fields(
+    body: &mut Value,
+    http_stream: Option<Value>,
+    http_background: Option<Value>,
+    http_type: Option<Value>,
+) {
+    let object = body.as_object_mut().expect("validated request object");
+    for (name, value) in [
+        ("stream", http_stream),
+        ("background", http_background),
+        ("type", http_type),
+    ] {
+        object.remove(name);
+        if let Some(value) = value {
+            object.insert(name.into(), value);
+        }
+    }
+}
+
+pub(crate) fn websocket_close_is_message_too_big(
+    frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>,
+) -> bool {
+    frame.is_some_and(|frame| u16::from(frame.code) == 1009)
+}
+
+pub(crate) fn websocket_error_is_message_too_big(error: &WebSocketError) -> bool {
+    matches!(error, WebSocketError::Capacity(_))
+}
+
+pub(crate) fn upstream_websocket_connect_timed_out(error: &anyhow::Error) -> bool {
+    error.chain().any(|source| {
+        source.is::<tokio::time::error::Elapsed>()
+            || source
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::TimedOut)
+    })
 }
 
 pub(crate) fn upstream_websocket_endpoint_is_unsupported(error: &anyhow::Error) -> bool {
@@ -1565,9 +1846,10 @@ impl WebSocketResponsesDownstream {
                                 }
                                 if self.interrupt_forwarding {
                                     self.pending_interrupt = Some(message);
-                                    return Err(DownstreamResponseInterrupt.into());
                                 }
-                                continue;
+                                // HTTP/SSE 回退、Chat/Anthropic 适配、xAI 及插件线路也必须立即响应
+                                // 下游 response.interrupt，避免静默吞掉中断让上游继续空跑烧额度。
+                                return Err(DownstreamResponseInterrupt.into());
                             }
                             if self.pending_messages.len() >= MAX_PENDING_WEBSOCKET_MESSAGES {
                                 drop(message);
@@ -1621,8 +1903,8 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
         }
     }
 
-    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
-        self.adapted_history.prepare(body)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        Some(&mut self.adapted_history)
     }
 
     fn prepare_native_http_fallback(
@@ -1649,10 +1931,6 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
             self.upstream.take();
         }
         restored
-    }
-
-    fn remember_adapted_response(&mut self, response_id: &str, output: &[Value]) -> Result<()> {
-        self.adapted_history.remember(response_id, output)
     }
 
     async fn write_error(
@@ -1706,9 +1984,60 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
             }),
         )?;
         self.write_text(encoded).await?;
-        self.native_history.observe(&event);
+        if self.native_history.observe(&event)
+            && !event["response"]["id"]
+                .as_str()
+                .is_some_and(is_codey_synthetic_response_id)
+        {
+            self.adapted_history.clear_all();
+        }
         self.steering.observe(&event);
         Ok(())
+    }
+
+    async fn write_borrowed_delta(
+        &mut self,
+        event_type: &'static str,
+        response_id: &str,
+        item_id: &str,
+        output_index: usize,
+        content_index: Option<usize>,
+        delta: &str,
+    ) -> Result<()> {
+        begin_compaction_delivery();
+        // Adapted-protocol synthetic deltas never carry a sequence_number, terminal status, or
+        // native history output item; when steering controls are active, route through write_event
+        // so sequence_response_event still assigns sequence numbers if needed.
+        if self.steering.controls_sent {
+            let event = match content_index {
+                Some(content_index) => json!({
+                    "type": event_type,
+                    "response_id": response_id,
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "content_index": content_index,
+                    "delta": delta,
+                }),
+                None => json!({
+                    "type": event_type,
+                    "response_id": response_id,
+                    "item_id": item_id,
+                    "output_index": output_index,
+                    "delta": delta,
+                }),
+            };
+            return self.write_event(&event).await;
+        }
+        let encoded = encode_responses_websocket_delta_event(
+            event_type,
+            response_id,
+            item_id,
+            output_index,
+            content_index,
+            delta,
+            self.stream_id.as_deref(),
+        )?;
+        self.write_text(encoded).await
     }
 
     async fn finish_event_stream(&mut self) -> Result<()> {
@@ -1744,6 +2073,9 @@ async fn forward_fallback_event(
     response_fix: Option<&NativeResponseFix>,
     probe: Option<&RouteRequestLogProbe>,
 ) -> Result<bool> {
+    if let Some(item_id) = responses_event_rejected_reasoning_item(&event) {
+        record_rejected_reasoning_item(item_id);
+    }
     normalize_response_failure(&mut event, retry_advice);
     if let Some(fix) = response_fix {
         fix.apply(&mut event);
@@ -1766,7 +2098,6 @@ pub(crate) async fn proxy_native_response_to_websocket(
     probe: Option<&RouteRequestLogProbe>,
 ) -> Result<()> {
     let status = response.status().as_u16();
-    let retry_advice = ResponseRetryAdvice::from_headers(response.headers());
     let upstream_request_id = upstream_request_id_from_headers(response.headers());
     let content_type = response
         .headers()
@@ -1779,10 +2110,15 @@ pub(crate) async fn proxy_native_response_to_websocket(
         prepare_upstream_response(response, "读取 Responses HTTP 上游响应失败", probe),
     )
     .await??;
+    let retry_advice = prepared.retry_advice.take();
     if prepared.is_sse {
         downstream.start_event_stream().await?;
-        let mut buffer = Vec::new();
-        let mut cursor = SseCursor::default();
+        prepared.retained.get_or_insert_with(Default::default);
+        let mut frames = SseFrameBuffer::with_budget(
+            "Responses HTTP 上游",
+            MAX_UPSTREAM_RESPONSE_BYTES,
+            RetainedMemoryBudget::default(),
+        );
         let mut done = false;
         let mut terminal = false;
         while let Some(chunk) = await_upstream(
@@ -1795,10 +2131,8 @@ pub(crate) async fn proxy_native_response_to_websocket(
         )
         .await??
         {
-            compact_sse_buffer(&mut buffer, &mut cursor);
-            buffer.extend_from_slice(&chunk);
-            ensure_sse_buffer_within_limit(&buffer, cursor.consumed)?;
-            while let Some(frame) = take_next_sse_frame(&buffer, &mut cursor) {
+            let mut input = chunk.as_ref();
+            while let Some(frame) = frames.next_frame(&mut input)? {
                 let Some(data) = sse_frame_data(frame)? else {
                     continue;
                 };
@@ -1826,10 +2160,7 @@ pub(crate) async fn proxy_native_response_to_websocket(
         }
         if !done
             && !terminal
-            && !buffer[cursor.consumed..]
-                .iter()
-                .all(u8::is_ascii_whitespace)
-            && let Some(data) = sse_frame_data(&buffer[cursor.consumed..])?
+            && let Some(data) = frames.tail_data()?
             && data.trim() != "[DONE]"
         {
             let event = serde_json::from_str::<Value>(&data)

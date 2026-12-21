@@ -602,6 +602,7 @@ fn runtime_disk_provider_replaces_chatgpt_resume_shim() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: true,
@@ -643,6 +644,7 @@ wire_api = "responses"
         let endpoint = crate::local_router::RuntimeRouterEndpoint {
             base_url: "http://127.0.0.1:43127/v1".into(),
             token: "launch-only-router-token".into(),
+            native_resume_token: "test-native-resume".into(),
             supports_websockets: false,
             supports_remote_compaction: false,
             requires_openai_auth: false,
@@ -676,6 +678,7 @@ fn isolated_runtime_restores_live_disk_provider_to_resume_shim() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: true,
@@ -684,9 +687,10 @@ fn isolated_runtime_restores_live_disk_provider_to_resume_shim() {
     let applied = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             local_router: Some(&endpoint),
             use_official_catalog: false,
@@ -805,6 +809,7 @@ fn remote_compaction_runtime_identity_returns_to_a_secret_free_resume_shim() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: false,
         supports_remote_compaction: true,
         requires_openai_auth: false,
@@ -855,6 +860,7 @@ fn local_router_accepts_a_codey_owned_resume_shim() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: true,
@@ -863,9 +869,10 @@ fn local_router_accepts_a_codey_owned_resume_shim() {
     let applied = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             local_router: Some(&endpoint),
             use_official_catalog: true,
@@ -913,6 +920,7 @@ fn isolated_runtime_config_creates_empty_codex_config_when_missing() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: false,
@@ -921,9 +929,10 @@ fn isolated_runtime_config_creates_empty_codex_config_when_missing() {
     let applied = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             local_router: Some(&endpoint),
             use_official_catalog: true,
@@ -1527,9 +1536,10 @@ fn native_runtime_forwards_user_catalog_with_the_same_resolved_path() {
     let applied = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             local_router: None,
             use_official_catalog: false,
@@ -1555,7 +1565,7 @@ fn native_runtime_forwards_user_catalog_with_the_same_resolved_path() {
     assert_eq!(resolved, home.join("models/custom.json"));
     assert_eq!(
         Some(resolved),
-        runtime_model_catalog_path(&home, false, None, &[]).unwrap()
+        runtime_model_catalog_path(&home, false, None, &Default::default()).unwrap()
     );
     assert_eq!(
         fs::read_to_string(home.join("config.toml")).unwrap(),
@@ -1574,9 +1584,10 @@ fn native_isolated_runtime_does_not_create_a_missing_codex_config() {
     let applied = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             local_router: None,
             use_official_catalog: false,
@@ -1623,14 +1634,14 @@ fn custom_context_runtime_overlay_keeps_external_catalog_and_config() {
             reserve_output_tokens: None,
         },
     )]);
-    validate_runtime_model_contexts(home.path(), &policies, &[]).unwrap();
+    validate_runtime_model_contexts(home.path(), &policies, &Default::default()).unwrap();
     assert!(
         !home
             .path()
             .join("model-catalogs/context-overrides")
             .exists()
     );
-    let path = runtime_model_catalog_path(home.path(), true, Some(&policies), &[])
+    let path = runtime_model_catalog_path(home.path(), true, Some(&policies), &Default::default())
         .unwrap()
         .unwrap();
     assert!(path.starts_with(home.path().join("model-catalogs/context-overrides")));
@@ -1647,7 +1658,13 @@ fn custom_context_runtime_overlay_keeps_external_catalog_and_config() {
     assert_eq!(fs::read(&source).unwrap(), original);
     assert_eq!(fs::read(runtime).unwrap(), runtime_bytes);
     assert_eq!(
-        runtime_model_catalog_path(home.path(), true, Some(&BTreeMap::new()), &[]).unwrap(),
+        runtime_model_catalog_path(
+            home.path(),
+            true,
+            Some(&BTreeMap::new()),
+            &Default::default()
+        )
+        .unwrap(),
         Some(source)
     );
 }
@@ -1686,11 +1703,12 @@ fn runtime_context_overlay_uses_user_catalog_and_reset_restores_its_path() {
         let applied = apply_isolated_runtime_router_config(
             &home,
             RouterApplyOptions {
+                olem: None,
                 remote_compaction_models: None,
                 local_router: router.then(test_runtime_router_endpoint),
                 use_official_catalog: router,
                 model_contexts: Some(contexts),
-                required_catalog_models: &[],
+                required_catalog_models: &Default::default(),
                 stream_max_retries: 5,
                 default_model: None,
                 fastctx_command: None,
@@ -1715,7 +1733,8 @@ fn runtime_context_overlay_uses_user_catalog_and_reset_restores_its_path() {
             assert_ne!(path, source);
             assert_eq!(
                 Some(path.clone()),
-                runtime_model_catalog_path(&home, true, Some(contexts), &[]).unwrap()
+                runtime_model_catalog_path(&home, true, Some(contexts), &Default::default())
+                    .unwrap()
             );
             let projected: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1750,13 +1769,17 @@ fn runtime_context_overlay_required_models_respect_router_and_catalog_selection(
     let generated = home.join(crate::model_catalog::relative_path());
     fs::create_dir_all(generated.parent().unwrap()).unwrap();
     fs::write(&generated, br#"{"models":[{"slug":"route/model","description":"Model","base_instructions":"Instructions","context_window":320000},{"slug":"disabled/model"}]}"#).unwrap();
-    let required = vec!["route/model".to_string()];
+    let required = crate::model_catalog::RequiredCatalogModels {
+        models: vec!["route/model".to_string()],
+        ..Default::default()
+    };
     let marker = temp.path().join("state/lease.json");
     let backup_root = temp.path().join("state/backups");
     for (router, use_catalog) in [(true, true), (true, false), (false, true), (false, false)] {
         let applied = apply_isolated_runtime_router_config(
             &home,
             RouterApplyOptions {
+                olem: None,
                 remote_compaction_models: None,
                 local_router: router.then(test_runtime_router_endpoint),
                 use_official_catalog: use_catalog,
@@ -1831,11 +1854,12 @@ fn context_budget_startup_applies_and_recovers_global_conflicts() {
     let applied = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             local_router: Some(test_runtime_router_endpoint()),
             use_official_catalog: true,
             model_contexts: Some(&policies),
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             default_model: None,
             fastctx_command: None,
@@ -1905,9 +1929,10 @@ fn isolated_runtime_skips_retry_overrides_for_builtin_providers() {
         let applied = apply_isolated_runtime_router_config(
             &home,
             RouterApplyOptions {
+                olem: None,
                 remote_compaction_models: None,
                 model_contexts: None,
-                required_catalog_models: &[],
+                required_catalog_models: &Default::default(),
                 stream_max_retries: 7,
                 local_router: None,
                 use_official_catalog: false,
@@ -1954,9 +1979,10 @@ fn isolated_runtime_keeps_retry_overrides_for_custom_providers() {
     let applied = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 7,
             local_router: None,
             use_official_catalog: false,
@@ -1989,6 +2015,7 @@ fn isolated_runtime_preserves_computer_use_without_adding_an_mcp() {
     let endpoint = RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "test-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: false,
@@ -2013,9 +2040,10 @@ fn isolated_runtime_preserves_computer_use_without_adding_an_mcp() {
             let applied = apply_isolated_runtime_router_config(
                 &home,
                 RouterApplyOptions {
+                    olem: None,
                     remote_compaction_models: None,
                     model_contexts: None,
-                    required_catalog_models: &[],
+                    required_catalog_models: &Default::default(),
                     stream_max_retries: 5,
                     local_router,
                     use_official_catalog: false,
@@ -2068,9 +2096,10 @@ wire_api = "responses"
     apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             local_router: None,
             use_official_catalog: false,
@@ -2136,6 +2165,7 @@ fn runtime_router_provider_advertises_websockets_only_when_enabled() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "test-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: true,
         supports_remote_compaction: false,
         requires_openai_auth: false,
@@ -2150,6 +2180,7 @@ fn runtime_router_separates_openai_identity_from_auth_shape() {
     let mut endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "test-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: true,
@@ -2240,9 +2271,10 @@ service_tier = "flex"
             let applied = apply_isolated_runtime_router_config(
                 &home,
                 RouterApplyOptions {
+                    olem: None,
                     remote_compaction_models: None,
                     model_contexts: None,
-                    required_catalog_models: &[],
+                    required_catalog_models: &Default::default(),
                     stream_max_retries: 5,
                     local_router,
                     use_official_catalog: false,
@@ -3469,6 +3501,7 @@ experimental_bearer_token = "upstream-secret-token"
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: false,
@@ -3477,9 +3510,10 @@ experimental_bearer_token = "upstream-secret-token"
     let applied = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             local_router: Some(&endpoint),
             use_official_catalog: true,
@@ -3611,6 +3645,7 @@ fn official_login_uses_the_websocket_router_without_overriding_builtin_openai() 
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: true,
         supports_remote_compaction: true,
         requires_openai_auth: true,
@@ -3619,9 +3654,10 @@ fn official_login_uses_the_websocket_router_without_overriding_builtin_openai() 
     let applied = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             local_router: Some(&endpoint),
             use_official_catalog: true,
@@ -3665,12 +3701,13 @@ fn builtin_catalog_roles_keep_the_selected_routes_compaction_mode() {
     apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: Some(&[DEFAULT_SUBAGENT_MODEL.to_string()]),
             local_router: Some(test_runtime_router_endpoint()),
             stream_max_retries: 5,
             use_official_catalog: false,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             default_model: None,
             fastctx_command: None,
             subagent_optimization: true,
@@ -3712,6 +3749,7 @@ wire_api = "responses"
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        native_resume_token: "test-native-resume".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: false,
@@ -3720,9 +3758,10 @@ wire_api = "responses"
     let error = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             remote_compaction_models: None,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             stream_max_retries: 5,
             local_router: Some(&endpoint),
             use_official_catalog: true,
@@ -3875,12 +3914,13 @@ fn isolated_scope_guard_adds_start_hooks_beside_the_subagent_gate() {
     let applied = apply_isolated_runtime_router_config(
         &home,
         RouterApplyOptions {
+            olem: None,
             local_router: Some(test_runtime_router_endpoint()),
             remote_compaction_models: None,
             stream_max_retries: 5,
             use_official_catalog: false,
             model_contexts: None,
-            required_catalog_models: &[],
+            required_catalog_models: &Default::default(),
             default_model: None,
             fastctx_command: None,
             subagent_optimization: true,

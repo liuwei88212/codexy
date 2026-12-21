@@ -15,10 +15,12 @@ mod diagnostics;
 mod extensions;
 mod models;
 mod native_plugins;
+mod network_recovery;
 mod official_accounts;
 mod plugins;
 mod prompt_optimization;
 mod runtime;
+mod storage_overview;
 mod updates;
 mod webhooks;
 mod wechat_claw;
@@ -31,6 +33,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, RwLock, oneshot, watch};
 
+pub(crate) use models::{
+    config_requires_codey_catalog_on_disk, native_subagent_model_state, native_upstream_model,
+};
 #[cfg(test)]
 use models::{
     config_with_current_provider_models, config_with_launch_pinned_transport,
@@ -47,7 +52,6 @@ use models::{
     runtime_supports_current_routes_for_hot_reload, sync_current_third_party_provider_state,
     sync_provider_models_for_launch, websocket_transport_requires_restart,
 };
-pub(crate) use models::{native_subagent_model_state, native_upstream_model};
 use plugins::{plugin_marketplace_status, prepare_computer_use, repair_plugin_marketplace};
 use prompt_optimization::{
     fetch_prompt_optimization_models_command, optimize_prompt_command,
@@ -86,7 +90,8 @@ use wechat_claw::{
 use crate::account_usage;
 use crate::cdp;
 use crate::codex_config::{
-    FastContextToolsStatus, codex_home, fast_context_tools_status, reconcile_runtime_subagent_roles,
+    FastContextToolsStatus, OlemStatus, codex_home, fast_context_tools_status, olem_status,
+    query_olem_gain, reconcile_runtime_subagent_roles,
 };
 use crate::codex_provider;
 use crate::codex_provider::OfficialAccountProfileStatus;
@@ -146,14 +151,12 @@ pub struct AppState {
     official_account_logins: Mutex<crate::official_accounts::LoginSessions>,
     /// SIWC 授权会话与 Codex 登录共用同一回调端口，两边同时只允许一条进行。
     official_siwc_logins: Mutex<crate::official_accounts::SiwcLoginSessions>,
-    /// 令牌刷新按账号串行执行。多个请求同时轮换同一个 refresh token 会让
-    /// 先写回的凭据立刻失效。
-    official_account_refresh_lock: Mutex<()>,
-    account_usage_cache: Arc<Mutex<account_usage::AccountUsageCaches>>,
+    account_usage_cache: Arc<account_usage::AccountUsageCaches>,
     pub runtime: Mutex<Option<Arc<CodeyRuntime>>>,
     pub(crate) failed_runtime_start: Mutex<Option<Arc<crate::launcher::PendingRuntimeCleanup>>>,
     runtime_operation: Mutex<()>,
     diagnostic_storage_operation: Mutex<()>,
+    storage_scan: BlockingMutex<std::sync::Weak<storage_overview::Scan>>,
     trace_log_write_protection_active: AtomicBool,
     trace_log_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
     #[cfg(test)]
@@ -261,7 +264,7 @@ fn load_config_or_defaults(store: &ConfigStore) -> (CodeyConfig, Option<String>)
 
 fn shared_http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .user_agent(format!("Codey/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("Codey/{}", env!("CODEY_APP_VERSION")))
         .connect_timeout(Duration::from_secs(5))
 }
 
@@ -298,12 +301,12 @@ impl AppState {
             official_account_probe_prewarm: Mutex::new(None),
             official_account_logins: Mutex::new(crate::official_accounts::LoginSessions::default()),
             official_siwc_logins: Mutex::new(crate::official_accounts::SiwcLoginSessions::default()),
-            official_account_refresh_lock: Mutex::new(()),
-            account_usage_cache: Arc::new(Mutex::new(account_usage::AccountUsageCaches::default())),
+            account_usage_cache: Arc::new(account_usage::AccountUsageCaches::default()),
             runtime: Mutex::new(None),
             failed_runtime_start: Mutex::new(None),
             runtime_operation: Mutex::new(()),
             diagnostic_storage_operation: Mutex::new(()),
+            storage_scan: BlockingMutex::default(),
             trace_log_write_protection_active: AtomicBool::new(false),
             trace_log_guard_state: Arc::new(trace_log_guard::TraceLogGuardState::default()),
             #[cfg(test)]
@@ -527,11 +530,24 @@ impl AppState {
             "/session/model" => {
                 let thread_id = bridge_string(&payload, "threadId");
                 let home = codex_home();
+                let resume = payload["resume"].as_bool() == Some(true);
+                let path = payload["path"].as_str().map(str::to_owned);
                 blocking_value("读取会话模型", move || {
-                    crate::session_model::read(home, &thread_id)
+                    if resume {
+                        crate::session_model::read_for_resume_path(
+                            home,
+                            &thread_id,
+                            path.as_deref(),
+                        )
+                    } else {
+                        crate::session_model::read(home, &thread_id)
+                    }
                 })
                 .await
             }
+            "/session/network-probe" => network_recovery::probe(self, &payload)
+                .await
+                .unwrap_or_else(api_error_message),
             "/session/titles" => cache_session_titles(self, &payload).await,
             "/session/timestamps" => {
                 let session_ids =
@@ -807,6 +823,8 @@ fn local_route_config_changed(previous: &CodeyConfig, next: &CodeyConfig) -> boo
         || previous.declared_official_models_by_provider
             != next.declared_official_models_by_provider
         || previous.upstream_models_by_provider != next.upstream_models_by_provider
+        || previous.upstream_speed_tiers_by_provider != next.upstream_speed_tiers_by_provider
+        || previous.model_ultrafast_by_provider != next.model_ultrafast_by_provider
         || previous.model_reasoning_efforts_by_provider != next.model_reasoning_efforts_by_provider
         || previous.model_context_by_provider != next.model_context_by_provider
         || previous.model_default_reasoning_efforts_by_provider
@@ -889,22 +907,41 @@ async fn commit_official_launch_routes(
     home: PathBuf,
 ) -> Result<(), String> {
     let _config_write_guard = state.config_write_lock.lock().await;
+    let previous = state.config.read().await.clone();
+    let known_provider_ids = previous
+        .upstream_speed_tiers_by_provider
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
     let current_accounts = state.official_accounts();
-    let official_launch = tokio::task::spawn_blocking(move || {
+    let probe_home = home.clone();
+    let (official_launch, account_provider_ids) = tokio::task::spawn_blocking(move || {
         let mut official_launch = official_launch;
-        official_launch.reconcile_current_accounts(&home, &current_accounts)?;
-        Ok::<_, anyhow::Error>(official_launch)
+        let account_provider_ids =
+            official_launch.reconcile_current_accounts(&probe_home, &current_accounts)?;
+        let account_provider_ids = official_accounts::include_existing_account_files(
+            &current_accounts,
+            account_provider_ids,
+            &known_provider_ids,
+        )?;
+        Ok::<_, anyhow::Error>((official_launch, account_provider_ids))
     })
     .await
     .map_err(|error| format!("校验官方账号线路任务异常退出：{error}"))?
     .map_err(|error| format!("校验官方账号线路失败：{error:#}"))?;
-    let previous = state.config.read().await.clone();
     if !previous.local_router_enabled {
-        let next = read_only_config_for_official_probe(previous, official_launch.status);
+        let mut next =
+            read_only_config_for_official_probe(previous.clone(), official_launch.status);
+        official_accounts::prune_deleted_account_speed_tiers(&mut next, &account_provider_ids);
+        if persisted_config_changed(&previous, &next) {
+            next.settings_revision = previous.settings_revision.saturating_add(1);
+            next = save_config_to_store(state, next).await?;
+        }
         *state.config.write().await = next;
         return Ok(());
     }
     let mut next = route_config_for_official_probe(&previous, official_launch)?;
+    official_accounts::prune_deleted_account_speed_tiers(&mut next, &account_provider_ids);
     // 派生时会按第三方线路占用的短名称挤开官方线路的短名称，把结果写回
     // 账号记录，账号面板显示的短名称才和线路列表、模型前缀保持一致。
     if let Err(error) =
@@ -923,7 +960,7 @@ async fn commit_official_launch_routes(
         if next.settings_revision == previous.settings_revision {
             next.settings_revision = previous.settings_revision.saturating_add(1);
         }
-        next = save_config_to_store(state, next)
+        next = models::save_config_with_route_speed_changes(state, &previous, next, &home)
             .await
             .map_err(|error| format!("保存启动线路准备结果失败：{error}"))?;
     }
@@ -1184,6 +1221,13 @@ fn persisted_config_changed(previous: &CodeyConfig, next: &CodeyConfig) -> bool 
 pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Value {
     let result = match command {
         "load_codey_config" => load_codey_config(state).await,
+        "query_olem_gain" => tokio::task::spawn_blocking(|| query_olem_gain(codex_home()))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|gain| {
+                gain.map(|value| json!(value))
+                    .map_err(|error| error.to_string())
+            }),
         "save_codey_config" => match codey_config_save_input(&args) {
             Ok(input) => save_codey_config_input(state, input).await,
             Err(error) => Err(error),
@@ -1196,6 +1240,7 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "save_selected_models"
         | "save_default_model"
         | "save_official_route_models" => models::invoke(state, command, &args).await,
+        "storage_overview" => storage_overview::invoke(state, &args).await,
         "detect_codex_app_path" => {
             let runtime = state.runtime.lock().await.clone();
             if let Some(runtime) = runtime {
@@ -1265,6 +1310,7 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
             }
         }
         "query_official_account_usage"
+        | "query_official_account_subscription"
         | "store_official_account_usage"
         | "list_official_accounts"
         | "refresh_official_account_routes"
@@ -1555,6 +1601,7 @@ pub async fn load_codey_config(state: &Arc<AppState>) -> Result<Value, String> {
     let model_state = current_model_state_async(&config).await?;
     timings.mark("modelStateMs");
     let fast_context_tools_status = current_fast_context_tools_status();
+    let olem_status = current_olem_status().await;
     let mut public_config = redacted_config(&config);
     public_config.fast_context_tools = embedded_fast_context_tools_enabled(
         public_config.fast_context_tools,
@@ -1571,6 +1618,7 @@ pub async fn load_codey_config(state: &Arc<AppState>) -> Result<Value, String> {
         "providerStatus": provider_status,
         "modelState": model_state,
         "fastContextToolsStatus": fast_context_tools_status,
+        "olemStatus": olem_status,
     }))
 }
 
@@ -1726,6 +1774,7 @@ struct CodeyConfigSaveInput {
     local_router_enabled_present: bool,
     route_request_log_present: bool,
     stream_max_retries_present: bool,
+    olem_present: bool,
     subagent_roles_present: bool,
     subagent_model_present: bool,
     subagent_reasoning_effort_present: bool,
@@ -1743,6 +1792,7 @@ impl CodeyConfigSaveInput {
             local_router_enabled_present: true,
             route_request_log_present: true,
             stream_max_retries_present: true,
+            olem_present: true,
             subagent_roles_present: true,
             subagent_model_present: true,
             subagent_reasoning_effort_present: true,
@@ -1766,6 +1816,7 @@ fn codey_config_save_input(args: &Value) -> Result<CodeyConfigSaveInput, String>
     let model_context_present = fields.contains_key("modelContextByProvider");
     let route_request_log_present = fields.contains_key("routeRequestLog");
     let stream_max_retries_present = fields.contains_key("streamMaxRetries");
+    let olem_present = fields.contains_key("olem");
     let subagent_roles_present = fields.contains_key("subagentRoles");
     let subagent_model_present = fields.contains_key("subagentModel");
     let subagent_reasoning_effort_present = fields.contains_key("subagentReasoningEffort");
@@ -1780,6 +1831,7 @@ fn codey_config_save_input(args: &Value) -> Result<CodeyConfigSaveInput, String>
         local_router_enabled_present,
         route_request_log_present,
         stream_max_retries_present,
+        olem_present,
         subagent_roles_present,
         subagent_model_present,
         subagent_reasoning_effort_present,
@@ -1805,6 +1857,7 @@ struct SavedCodeyConfig {
     config: CodeyConfig,
     reconcile_subagent_config: bool,
     fast_context_tools_status: FastContextToolsStatus,
+    olem_status: OlemStatus,
 }
 
 async fn save_codey_config_locked(
@@ -1819,6 +1872,7 @@ async fn save_codey_config_locked(
         local_router_enabled_present,
         route_request_log_present,
         stream_max_retries_present,
+        olem_present,
         subagent_roles_present,
         subagent_model_present,
         subagent_reasoning_effort_present,
@@ -1969,6 +2023,19 @@ async fn save_codey_config_locked(
         config_input.fast_context_tools,
         &fast_context_tools_status,
     );
+    let olem_status = current_olem_status().await;
+    if olem_present {
+        let requested = config_input.olem;
+        if requested.enabled && requested != previous.olem {
+            if requested.tools().is_empty() {
+                return Err("请至少选择一项 Olem 功能".to_string());
+            }
+            if !olem_status.available || !olem_status.configuration_allows_registration() {
+                return Err("内置 Olem 不可用或与已有配置冲突，请刷新设置后重试".to_string());
+            }
+        }
+        config.olem = requested;
+    }
     config.subagent_optimization = config_input.subagent_optimization;
     let mut explicitly_configured_subagent_models = Vec::new();
     let default_role_supplied = subagent_roles_present
@@ -2049,7 +2116,9 @@ async fn save_codey_config_locked(
     let reconcile_subagent_config = should_reconcile_runtime_subagent_config(&previous, &config);
     config.settings_revision = previous.settings_revision.saturating_add(1);
     let trace_guard_changed = config.disable_trace_log_writes != previous.disable_trace_log_writes;
-    let config = save_config_to_store(state, config).await?;
+    let config =
+        models::save_config_with_route_speed_changes(state, &previous, config, codex_home())
+            .await?;
     *state.config.write().await = config.clone();
     if trace_guard_changed {
         config_apply::request_trace_apply(state);
@@ -2065,6 +2134,7 @@ async fn save_codey_config_locked(
         config,
         reconcile_subagent_config,
         fast_context_tools_status,
+        olem_status,
     })
 }
 
@@ -2088,9 +2158,9 @@ pub(crate) fn install_plugin_route_handler(state: Arc<AppState>) {
                 .map_err(|error| error.to_string())
         })
     }));
-    let weak = Arc::downgrade(&state);
+    let weak_for_siwc = Arc::downgrade(&state);
     crate::official_accounts::set_siwc_invalidated_listener(Some(Arc::new(move |account_id| {
-        let Some(state) = weak.upgrade() else {
+        let Some(state) = weak_for_siwc.upgrade() else {
             return;
         };
         let Some(runtime) = state.runtime_handle.clone() else {
@@ -2105,6 +2175,25 @@ pub(crate) fn install_plugin_route_handler(state: Arc<AppState>) {
             .await;
         });
     })));
+    let weak_for_official = Arc::downgrade(&state);
+    crate::official_accounts::set_official_account_invalidated_listener(Some(Arc::new(
+        move |account_id| {
+            let Some(state) = weak_for_official.upgrade() else {
+                return;
+            };
+            let Some(runtime) = state.runtime_handle.clone() else {
+                return;
+            };
+            runtime.spawn(async move {
+                official_accounts::refresh_official_routes_after_invalid_account(
+                    &state,
+                    "router_token_refresh",
+                    &account_id,
+                )
+                .await;
+            });
+        },
+    )));
     let state = Arc::clone(&state);
     crate::codey_plugins::set_route_handler(Arc::new(move |plugin_id, change| {
         let (route_id, _) = apply_plugin_route_change(&state, plugin_id, change)?;
@@ -2120,17 +2209,41 @@ fn apply_plugin_route_change(
     let _write_guard = state.config_write_lock.blocking_lock();
     let current = state.config.blocking_read().clone();
     let mut next = current.clone();
+    let mut rebind_transport = false;
     let route_id = match change {
+        crate::codey_plugins::RouteChange::ValidateUpsert {
+            spec,
+            create_if_missing,
+        } => {
+            crate::plugin_routes::upsert(&mut next, plugin_id, *spec, create_if_missing)?;
+            return Ok((None, false));
+        }
         crate::codey_plugins::RouteChange::Upsert {
             spec,
             create_if_missing,
-        } => crate::plugin_routes::upsert(&mut next, plugin_id, *spec, create_if_missing)?,
+            rebind_transport: rebind,
+        } => {
+            rebind_transport = rebind;
+            crate::plugin_routes::upsert(&mut next, plugin_id, *spec, create_if_missing)?
+        }
         crate::codey_plugins::RouteChange::Release => {
             crate::plugin_routes::release(&mut next, plugin_id);
             None
         }
     };
     if next == current {
+        if rebind_transport {
+            // 配置内容未变也要替换传输实例；走统一交付队列，不能绕过正在执行的目录回滚。
+            if state.runtime_handle.is_some() {
+                config_apply::enqueue(state, false);
+            } else if let Ok(guard) = state.runtime.try_lock()
+                && let Some(runtime) = guard.as_ref()
+            {
+                runtime
+                    .sync_local_router_routes(&current)
+                    .map_err(|error| format!("{error:#}"))?;
+            }
+        }
         return Ok((route_id, false));
     }
     // 与手动启停线路一致：子代理不能继续引用已消失的插件模型。
@@ -2141,11 +2254,25 @@ fn apply_plugin_route_change(
         next = next.normalize();
     }
     next.settings_revision = current.settings_revision.saturating_add(1);
-    let stored = state
-        .store
-        .persist(next)
-        .map_err(|error| format!("{error:#}"))?;
-    *state.config.blocking_write() = stored;
+    let catalog_refresh =
+        models::refresh_existing_catalog_for_config_change(&current, &next, codex_home())?;
+    let stored = match state.store.persist(next) {
+        Ok(stored) => stored,
+        Err(error) => {
+            return Err(models::rollback_model_catalog_after_config_save(
+                catalog_refresh,
+                format!("{error:#}"),
+            ));
+        }
+    };
+    *state.config.blocking_write() = stored.clone();
+    if rebind_transport
+        && state.runtime_handle.is_none()
+        && let Ok(guard) = state.runtime.try_lock()
+        && let Some(runtime) = guard.as_ref()
+    {
+        let _ = runtime.sync_local_router_routes(&stored);
+    }
     config_apply::enqueue(state, true);
     Ok((route_id, true))
 }
@@ -2252,6 +2379,20 @@ fn retain_route_scoped_config(config: &mut CodeyConfig) {
     config
         .upstream_models_by_provider
         .retain(|provider_id, _| provider_ids.contains(provider_id));
+    config
+        .upstream_speed_tiers_by_provider
+        .retain(|provider_id, _| provider_ids.contains(provider_id));
+}
+
+async fn current_olem_status() -> OlemStatus {
+    tokio::task::spawn_blocking(|| olem_status(codex_home()))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(OlemStatus {
+            detection_failed: true,
+            ..Default::default()
+        })
 }
 
 fn current_fast_context_tools_status() -> FastContextToolsStatus {
@@ -2308,6 +2449,7 @@ async fn finish_codey_config_save(
         "providerStatus":provider_status,
         "modelState":model_state,
         "fastContextToolsStatus":saved.fast_context_tools_status,
+        "olemStatus":saved.olem_status,
         "restartRequired":restart_required,
         "routeRequestLogHotReloaded":route_request_log_hot_reload.reloaded(),
         "routeRequestLogHealth":route_request_log_hot_reload.health(),
@@ -2673,7 +2815,8 @@ async fn hot_reload_runtime_subagent_config_locked(
     let current_config = state.config.read().await.clone();
     let config_matches = current_config.subagent_optimization
         && RuntimeSubagentConfig::from_config(&current_config) == desired_config
-        && current_config.fast_context_tools == config.fast_context_tools;
+        && current_config.fast_context_tools == config.fast_context_tools
+        && current_config.olem == config.olem;
     if !config_matches {
         return SubagentHotReloadOutcome::superseded(
             "Codey 设置在子代理配置热更新前已被更新；已跳过过期配置",
@@ -2731,7 +2874,8 @@ async fn hot_reload_runtime_subagent_config_locked(
             let latest_config = state.config.read().await.clone();
             let config_matches = latest_config.subagent_optimization
                 && RuntimeSubagentConfig::from_config(&latest_config) == desired_config
-                && latest_config.fast_context_tools == config.fast_context_tools;
+                && latest_config.fast_context_tools == config.fast_context_tools
+                && latest_config.olem == config.olem;
             let current_runtime = state.runtime.lock().await.clone();
             let same_runtime = current_runtime
                 .as_ref()
@@ -2865,14 +3009,9 @@ async fn query_official_account_usage(
     }
 
     let home = codex_home();
-    let mut cache = state.account_usage_cache.lock().await;
-    account_usage::query_snapshot(
-        cache.for_codex_home(home),
-        home,
-        force_refresh,
-        official_proxy.as_deref(),
-    )
-    .await
+    let account_cache = state.account_usage_cache.cache_for_codex_home(home);
+    let mut cache = account_cache.lock().await;
+    account_usage::query_snapshot(&mut cache, home, force_refresh, official_proxy.as_deref()).await
 }
 
 /// 页头额度跟随设为默认的账号。没有默认账号时回落到账号列表里最早的一条，
@@ -2958,9 +3097,10 @@ async fn query_stored_official_account_usage(
     }
     let upstream_proxy = official_account_usage_proxy(state, &account_id).await;
     let snapshot = {
-        let mut cache = state.account_usage_cache.lock().await;
+        let account_cache = state.account_usage_cache.cache_for_auth_path(&auth_path);
+        let mut cache = account_cache.lock().await;
         account_usage::query_snapshot_at(
-            cache.for_auth_path(&auth_path),
+            &mut cache,
             &auth_path,
             force_refresh,
             upstream_proxy.as_deref(),
@@ -3132,11 +3272,13 @@ pub(super) fn config_requires_restart_with_route_status(
     provider_route_restart_required
         || applied.codex_app_path != current.codex_app_path
         || applied.user_scripts != current.user_scripts
-        || applied.stream_max_retries != current.stream_max_retries
+        || (!current.local_router_enabled
+            && applied.stream_max_retries != current.stream_max_retries)
         || applied.slim_codex_pet != current.slim_codex_pet
         || applied.gpu_launch_mode != current.gpu_launch_mode
         || applied.codex_launch_proxy != current.codex_launch_proxy
         || applied.fast_context_tools != current.fast_context_tools
+        || ((applied.olem.enabled || current.olem.enabled) && applied.olem != current.olem)
         || applied.subagent_optimization != current.subagent_optimization
         || applied.scope_guard != current.scope_guard
         || !applied
@@ -3159,6 +3301,20 @@ pub(super) fn provider_route_restart_required_for_runtime(
         || native_web_search_capability_requires_restart(applied, current)
 }
 
+fn runtime_routes_need_restart(runtime: &CodeyRuntime, current: &CodeyConfig) -> bool {
+    let applied = &runtime.applied_config;
+    match &runtime.live_catalog {
+        Some(catalog) => {
+            !models::live_catalog_routes_compatible(applied, current)
+                || catalog.blocks_custom_context(current)
+        }
+        None => {
+            provider_route_restart_required_for_runtime(applied, current)
+                || applied.stream_max_retries != current.stream_max_retries
+        }
+    }
+}
+
 async fn runtime_config_requires_restart(state: &Arc<AppState>, current: &CodeyConfig) -> bool {
     let runtime = state.runtime.lock().await.clone();
     let Some(runtime) = runtime else {
@@ -3166,8 +3322,7 @@ async fn runtime_config_requires_restart(state: &Arc<AppState>, current: &CodeyC
     };
     let applied_models = runtime.applied_model_config().await;
     let applied_subagent = runtime.applied_subagent_config().await;
-    let provider_route_restart_required =
-        provider_route_restart_required_for_runtime(&runtime.applied_config, current);
+    let provider_route_restart_required = runtime_routes_need_restart(&runtime, current);
     config_requires_restart_with_route_status(
         provider_route_restart_required,
         &runtime.applied_config,

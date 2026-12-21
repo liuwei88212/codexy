@@ -419,6 +419,7 @@ mod tests {
                         local_router::RuntimeRouterEndpoint {
                             base_url: "http://127.0.0.1:12345/v1".to_string(),
                             token: "test-router-token".to_string(),
+                            native_resume_token: "test-native-resume".into(),
                             supports_websockets: false,
                             supports_remote_compaction: false,
                             requires_openai_auth,

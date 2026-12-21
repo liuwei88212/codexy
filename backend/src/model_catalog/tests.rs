@@ -149,6 +149,7 @@ fn catalog_operation_reuses_runtime_resolution_across_refresh_and_state_reads() 
         &[],
         CapabilityLists::default(),
         CatalogOverrides {
+            speed_tiers: None,
             plugin_contexts: &BTreeMap::new(),
             contexts: &BTreeMap::new(),
             reasoning_efforts: &BTreeMap::new(),
@@ -431,7 +432,7 @@ fn account_merge_excludes_old_runtime_templates_but_preserves_official_cache() {
 }
 
 #[test]
-fn account_snapshot_ultrafast_follows_the_two_x_fast_family() {
+fn account_snapshot_ultrafast_follows_declared_tiers() {
     let home = tempfile::tempdir().unwrap();
     write_cache(home.path());
     let snapshot = json!({
@@ -442,13 +443,15 @@ fn account_snapshot_ultrafast_follows_the_two_x_fast_family() {
                 "slug": "gpt-6.1-sol",
                 "display_name": "GPT-6.1-Sol",
                 "visibility": "list",
-                "description": "GPT-6.1-Sol"
+                "description": "GPT-6.1-Sol",
+                "additional_speed_tiers": ["fast", "ultrafast"]
             },
             {
                 "slug": "gpt-6-astra",
                 "display_name": "GPT-6-Astra",
                 "visibility": "list",
-                "description": "GPT-6-Astra"
+                "description": "GPT-6-Astra",
+                "additional_speed_tiers": ["fast", "ultrafast"]
             },
             {
                 "slug": "gpt-5.6-sol",
@@ -490,12 +493,12 @@ fn account_snapshot_ultrafast_follows_the_two_x_fast_family() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|tier| tier["id"] == ULTRAFAST_SERVICE_TIER_ID)
+            .any(|tier| tier["id"] == ULTRAFAST_TIER_ID)
     );
 }
 
 #[test]
-fn route_alias_for_six_one_sol_keeps_ultrafast_speed() {
+fn third_party_route_alias_does_not_inherit_official_ultrafast() {
     let home = tempfile::tempdir().unwrap();
     let mut cache = official_cache();
     cache["models"].as_array_mut().unwrap().push(json!({
@@ -506,7 +509,7 @@ fn route_alias_for_six_one_sol_keeps_ultrafast_speed() {
         "default_reasoning_level": "low",
         "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}],
         "service_tiers": [{"id": "priority"}],
-        "additional_speed_tiers": ["fast"]
+        "additional_speed_tiers": ["fast", "ultrafast"]
     }));
     fs::write(
         home.path().join("models_cache.json"),
@@ -527,11 +530,11 @@ fn route_alias_for_six_one_sol_keeps_ultrafast_speed() {
         .find(|model| model["slug"] == "route-x/gpt-6.1-sol")
         .unwrap();
     assert_native_fast(alias);
-    assert_native_ultrafast(alias);
+    assert!(!declares_tier(alias, ULTRAFAST_TIER_ID, ULTRAFAST_TIER_ID));
 }
 
 #[test]
-fn ultrafast_speed_support_is_limited_to_the_two_x_fast_family() {
+fn ultrafast_manual_setting_requires_a_sol_or_astra_model_segment() {
     for slug in [
         "gpt-6.1-sol",
         "gpt-6.1-sol-wm",
@@ -541,22 +544,24 @@ fn ultrafast_speed_support_is_limited_to_the_two_x_fast_family() {
         "gpt-6-astra",
         "gpt-6-astra-wm",
         "codey-official-account-x/gpt-6-astra",
+        "gpt-5.6-sol",
+        "gpt-6-sol",
+        "route-x/gpt-6-astra-max",
     ] {
-        let model = json!({ "slug": slug });
-        assert!(supports_ultrafast_speed(&model), "{slug} 应支持 Ultrafast");
+        assert!(
+            crate::config::can_configure_ultrafast(slug),
+            "{slug} 应支持 Ultrafast"
+        );
     }
     for slug in [
-        "gpt-5.6-sol",
         "gpt-5.6-luna",
-        "gpt-6-sol",
         "gpt-6-luna",
         "gpt-6.1-sol2",
         "gpt-6-astra2",
-        "route-x/gpt-6-astra-max",
+        "sol/other-model",
     ] {
-        let model = json!({ "slug": slug });
         assert!(
-            !supports_ultrafast_speed(&model),
+            !crate::config::can_configure_ultrafast(slug),
             "{slug} 不应支持 Ultrafast"
         );
     }
@@ -569,19 +574,24 @@ fn ultrafast_speed_controls_keep_fast_first_and_stay_idempotent() {
         "service_tiers": [{ "id": FAST_SERVICE_TIER_ID, "name": "Fast" }],
         "additional_speed_tiers": [FAST_SPEED_TIER_ID]
     });
-    add_ultrafast_speed_controls(&mut model);
-    add_ultrafast_speed_controls(&mut model);
+    let mut policy = ModelSpeedPolicy {
+        tiers: None,
+        ultrafast: Some(true),
+    };
+    apply_model_speed_policy(&mut model, Some(&policy));
+    apply_model_speed_policy(&mut model, Some(&policy));
 
     let tiers = model["service_tiers"].as_array().unwrap();
     assert_eq!(tiers.len(), 2);
     assert_eq!(tiers[0]["id"], FAST_SERVICE_TIER_ID);
-    assert_eq!(tiers[1]["id"], ULTRAFAST_SERVICE_TIER_ID);
+    assert_eq!(tiers[1]["id"], ULTRAFAST_TIER_ID);
     assert_eq!(
         model["additional_speed_tiers"],
-        json!([FAST_SPEED_TIER_ID, ULTRAFAST_SPEED_TIER_ID])
+        json!([FAST_SPEED_TIER_ID, ULTRAFAST_TIER_ID])
     );
 
-    remove_ultrafast_speed_controls(&mut model);
+    policy.ultrafast = Some(false);
+    apply_model_speed_policy(&mut model, Some(&policy));
     assert_eq!(model["service_tiers"].as_array().unwrap().len(), 1);
     assert_eq!(model["additional_speed_tiers"], json!([FAST_SPEED_TIER_ID]));
 }
@@ -789,6 +799,7 @@ fn combined_catalog_refresh_preserves_staged_context_and_reasoning_results() {
         }],
     )]);
     let overrides = CatalogOverrides {
+        speed_tiers: None,
         plugin_contexts: &Default::default(),
         contexts: &contexts,
         reasoning_efforts: &efforts,
@@ -816,6 +827,7 @@ fn combined_catalog_refresh_preserves_staged_context_and_reasoning_results() {
     apply_catalog_overrides(
         combined.path(),
         CatalogOverrides {
+            speed_tiers: None,
             plugin_contexts: &Default::default(),
             contexts: &contexts,
             reasoning_efforts: &no_efforts,
@@ -856,6 +868,7 @@ fn route_display_names_replace_raw_route_ids_in_the_generated_catalog() {
         &selected,
         CapabilityLists::default(),
         CatalogOverrides {
+            speed_tiers: None,
             plugin_contexts: &Default::default(),
             contexts: &Default::default(),
             reasoning_efforts: &Default::default(),
@@ -877,6 +890,7 @@ fn route_display_names_replace_raw_route_ids_in_the_generated_catalog() {
     apply_catalog_overrides(
         home.path(),
         CatalogOverrides {
+            speed_tiers: None,
             plugin_contexts: &Default::default(),
             contexts: &Default::default(),
             reasoning_efforts: &Default::default(),
@@ -919,6 +933,7 @@ fn invalid_override_keeps_previous_catalog_for_generation_and_cached_updates() {
     )]);
     let efforts = std::collections::BTreeMap::new();
     let overrides = CatalogOverrides {
+        speed_tiers: None,
         plugin_contexts: &Default::default(),
         contexts: &contexts,
         reasoning_efforts: &efforts,
@@ -973,6 +988,7 @@ fn benchmark_combined_catalog_refresh() {
         .collect();
     let efforts = std::collections::BTreeMap::new();
     let overrides = CatalogOverrides {
+        speed_tiers: None,
         plugin_contexts: &Default::default(),
         contexts: &contexts,
         reasoning_efforts: &efforts,
@@ -1154,9 +1170,9 @@ fn assert_native_fast(model: &Value) {
 
 fn assert_native_ultrafast(model: &Value) {
     assert!(
-        model["service_tiers"].as_array().is_some_and(|tiers| tiers
-            .iter()
-            .any(|tier| tier["id"] == ULTRAFAST_SERVICE_TIER_ID)),
+        model["service_tiers"]
+            .as_array()
+            .is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == ULTRAFAST_TIER_ID)),
         "{} 的 service_tiers 缺少 Ultrafast：{}",
         model["slug"],
         model["service_tiers"]
@@ -1164,7 +1180,7 @@ fn assert_native_ultrafast(model: &Value) {
     assert!(
         model["additional_speed_tiers"]
             .as_array()
-            .is_some_and(|tiers| tiers.iter().any(|tier| tier == ULTRAFAST_SPEED_TIER_ID)),
+            .is_some_and(|tiers| tiers.iter().any(|tier| tier == ULTRAFAST_TIER_ID)),
         "{} 的 additional_speed_tiers 缺少 Ultrafast：{}",
         model["slug"],
         model["additional_speed_tiers"]
@@ -2024,6 +2040,7 @@ fn catalog_overrides_do_not_restore_third_party_compaction_identity() {
     let empty_efforts = BTreeMap::new();
     let display_names = BTreeMap::from([("route/gpt-5.6-sol".into(), "Route Sol".into())]);
     let overrides = CatalogOverrides {
+        speed_tiers: None,
         plugin_contexts: &empty_contexts,
         contexts: &contexts,
         reasoning_efforts: &empty_efforts,
@@ -2848,7 +2865,8 @@ fn cold_start_replaces_stale_codey_fast_metadata() {
     let mut stale_catalog = official_cache();
     stale_catalog["codey_runtime_source"] = json!(catalog_source_for_app(""));
     for model in stale_catalog["models"].as_array_mut().unwrap() {
-        add_fast_speed_controls(model);
+        model["service_tiers"] = json!([{"id": FAST_SERVICE_TIER_ID}]);
+        model["additional_speed_tiers"] = json!([FAST_SPEED_TIER_ID]);
     }
     let catalog_path = home.path().join(MODEL_CATALOG_RELATIVE_PATH);
     fs::create_dir_all(catalog_path.parent().unwrap()).unwrap();
@@ -3508,7 +3526,7 @@ fn newer_snapshot_supersedes_a_stale_cache_entry() {
 
 #[cfg(test)]
 #[test]
-fn removing_context_override_restores_the_original_model_budget() {
+fn removing_context_override_restores_the_official_default_and_capacity() {
     let original = json!({
         "slug":"gpt-5.6-sol",
         "context_window":272000,
@@ -3531,6 +3549,7 @@ fn removing_context_override_restores_the_original_model_budget() {
         apply_overrides_to_models(
             &mut models,
             CatalogOverrides {
+                speed_tiers: None,
                 plugin_contexts: &empty,
                 contexts: overrides,
                 reasoning_efforts: &Default::default(),
@@ -3543,11 +3562,17 @@ fn removing_context_override_restores_the_original_model_budget() {
             assert_eq!(models[0]["auto_compact_token_limit"], 100_000);
         }
     }
+    assert_eq!(
+        models[0]["codey_context_base"]["context_window"],
+        original["context_window"]
+    );
+    let mut expected = original;
+    expected["context_window"] = json!(400_000);
     models[0]
         .as_object_mut()
         .unwrap()
         .remove("codey_context_base");
-    assert_eq!(models[0], original);
+    assert_eq!(models[0], expected);
 }
 
 #[cfg(test)]
@@ -3574,11 +3599,14 @@ fn custom_context_overlay_preserves_source_and_uses_immutable_versions() {
             reserve_output_tokens: Some(16_000),
         },
     )]);
-    let first = prepare_context_catalog_overlay(home.path(), &source, &policies, &[]).unwrap();
+    let first =
+        prepare_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
+            .unwrap();
     assert_ne!(first, source);
     assert_eq!(
         first,
-        prepare_context_catalog_overlay(home.path(), &source, &policies, &[]).unwrap()
+        prepare_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
+            .unwrap()
     );
     let first_bytes = fs::read(&first).unwrap();
     let first_value: Value = serde_json::from_slice(&first_bytes).unwrap();
@@ -3590,18 +3618,28 @@ fn custom_context_overlay_preserves_source_and_uses_immutable_versions() {
         .get_mut("gpt-5.6-sol")
         .unwrap()
         .context_window_tokens = 400_000;
-    let second = prepare_context_catalog_overlay(home.path(), &source, &policies, &[]).unwrap();
+    let second =
+        prepare_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
+            .unwrap();
     assert_ne!(first, second);
     assert_eq!(fs::read(&first).unwrap(), first_bytes);
     assert_eq!(
-        prepare_context_catalog_overlay(home.path(), &source, &BTreeMap::new(), &[]).unwrap(),
+        prepare_context_catalog_overlay(
+            home.path(),
+            &source,
+            &BTreeMap::new(),
+            &Default::default()
+        )
+        .unwrap(),
         source
     );
     assert_eq!(fs::read(&source).unwrap(), source_bytes);
     let mut updated = original;
     updated["models"][0]["base_instructions"] = json!("Updated by user");
     fs::write(&source, serde_json::to_vec(&updated).unwrap()).unwrap();
-    let third = prepare_context_catalog_overlay(home.path(), &source, &policies, &[]).unwrap();
+    let third =
+        prepare_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
+            .unwrap();
     assert_ne!(second, third);
     let latest: Value = serde_json::from_slice(&fs::read(third).unwrap()).unwrap();
     assert_eq!(latest["models"][0]["base_instructions"], "Updated by user");
@@ -3650,7 +3688,9 @@ fn custom_context_overlay_supplements_exact_route_models_with_full_metadata() {
             reserve_output_tokens: Some(16_000),
         },
     )]);
-    let first = prepare_context_catalog_overlay(home.path(), &source, &policies, &[]).unwrap();
+    let first =
+        prepare_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
+            .unwrap();
     let first_bytes = fs::read(&first).unwrap();
     let projected: Value = serde_json::from_slice(&first_bytes).unwrap();
     let mut expected = original.clone();
@@ -3670,7 +3710,8 @@ fn custom_context_overlay_supplements_exact_route_models_with_full_metadata() {
     );
     assert_eq!(
         first,
-        prepare_context_catalog_overlay(home.path(), &source, &policies, &[]).unwrap()
+        prepare_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
+            .unwrap()
     );
 
     runtime_model["base_instructions"] = json!("Updated Codey instructions");
@@ -3679,7 +3720,9 @@ fn custom_context_overlay_supplements_exact_route_models_with_full_metadata() {
         serde_json::to_vec(&json!({"models": [runtime_model]})).unwrap(),
     )
     .unwrap();
-    let second = prepare_context_catalog_overlay(home.path(), &source, &policies, &[]).unwrap();
+    let second =
+        prepare_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
+            .unwrap();
     assert_ne!(first, second);
     assert_eq!(fs::read(&first).unwrap(), first_bytes);
     assert_eq!(fs::read(&source).unwrap(), source_bytes);
@@ -3716,7 +3759,7 @@ fn custom_context_overlay_prefers_source_without_reading_unneeded_fallback() {
         b"invalid runtime catalog".as_slice(),
     ] {
         fs::write(&runtime_path, fallback).unwrap();
-        let overlay = render_context_catalog_overlay(home.path(), &source, &policies, &[])
+        let overlay = render_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
             .unwrap()
             .unwrap();
         let projected: Value = serde_json::from_slice(&overlay).unwrap();
@@ -3769,7 +3812,8 @@ fn custom_context_overlay_rejects_missing_or_ambiguous_fallback_models() {
         let runtime_bytes = serde_json::to_vec(&catalog).unwrap();
         fs::write(&runtime_path, &runtime_bytes).unwrap();
         let error =
-            prepare_context_catalog_overlay(home.path(), &source, &policies, &[]).unwrap_err();
+            prepare_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
+                .unwrap_err();
         assert!(error.is::<ContextBudgetCatalogError>());
         assert!(error.to_string().contains(message), "{error}");
         assert_eq!(fs::read(&source).unwrap(), original);
@@ -3811,7 +3855,8 @@ fn custom_context_overlay_rejects_missing_ambiguous_or_invalid_models() {
         let bytes = serde_json::to_vec(&catalog).unwrap();
         fs::write(&source, &bytes).unwrap();
         let error =
-            prepare_context_catalog_overlay(home.path(), &source, &policies, &[]).unwrap_err();
+            prepare_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
+                .unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
         assert_eq!(
             error.is::<ContextBudgetCatalogError>(),
@@ -3827,10 +3872,12 @@ fn custom_context_overlay_rejects_missing_ambiguous_or_invalid_models() {
         );
     }
     fs::write(&source, b"not json").unwrap();
-    let error = render_context_catalog_overlay(home.path(), &source, &policies, &[]).unwrap_err();
+    let error =
+        render_context_catalog_overlay(home.path(), &source, &policies, &Default::default())
+            .unwrap_err();
     assert!(!error.is::<ContextBudgetCatalogError>());
     assert!(
-        render_context_catalog_overlay(home.path(), &source, &BTreeMap::new(), &[])
+        render_context_catalog_overlay(home.path(), &source, &BTreeMap::new(), &Default::default())
             .unwrap()
             .is_none()
     );
@@ -3841,7 +3888,9 @@ fn custom_context_overlay_rejects_missing_ambiguous_or_invalid_models() {
         .get_mut("route/model")
         .unwrap()
         .auto_compact_token_limit = Some(128_000);
-    let error = prepare_context_catalog_overlay(home.path(), &source, &invalid, &[]).unwrap_err();
+    let error =
+        prepare_context_catalog_overlay(home.path(), &source, &invalid, &Default::default())
+            .unwrap_err();
     assert!(error.is::<ContextBudgetCatalogError>());
     assert_eq!(fs::read(&source).unwrap(), original);
     assert!(
@@ -3882,7 +3931,10 @@ fn custom_context_overlay_keeps_required_models_after_budget_removal() {
     fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
     let runtime_bytes = serde_json::to_vec(&json!({"models": [cached_model]})).unwrap();
     fs::write(&runtime_path, &runtime_bytes).unwrap();
-    let required = vec!["ROUTE/MODEL".to_string(), "route/model".to_string()];
+    let required = RequiredCatalogModels {
+        models: vec!["ROUTE/MODEL".to_string(), "route/model".to_string()],
+        ..Default::default()
+    };
 
     let first =
         prepare_context_catalog_overlay(home.path(), &source, &policies, &required).unwrap();
@@ -3932,11 +3984,14 @@ fn custom_context_overlay_required_only_preserves_plugin_and_unmarked_metadata()
         serde_json::to_vec(&json!({"models": models})).unwrap(),
     )
     .unwrap();
-    let required = vec![
-        "route/plugin".into(),
-        "route/unmarked".into(),
-        "ROUTE/PLUGIN".into(),
-    ];
+    let required = RequiredCatalogModels {
+        models: vec![
+            "route/plugin".into(),
+            "route/unmarked".into(),
+            "ROUTE/PLUGIN".into(),
+        ],
+        ..Default::default()
+    };
 
     let overlay = render_context_catalog_overlay(home.path(), &source, &BTreeMap::new(), &required)
         .unwrap()
@@ -3954,7 +4009,10 @@ fn custom_context_overlay_complete_required_catalog_reuses_source() {
     let runtime_path = home.path().join(relative_path());
     fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
     fs::write(&runtime_path, b"invalid unused fallback").unwrap();
-    let required = vec!["ROUTE/MODEL".into(), "route/model".into()];
+    let required = RequiredCatalogModels {
+        models: vec!["ROUTE/MODEL".into(), "route/model".into()],
+        ..Default::default()
+    };
 
     assert!(
         render_context_catalog_overlay(home.path(), &source, &BTreeMap::new(), &required)
@@ -3979,12 +4037,18 @@ fn custom_context_overlay_without_requirements_does_not_read_catalogs() {
     let home = tempfile::tempdir().unwrap();
     let source = home.path().join("missing.json");
     assert!(
-        render_context_catalog_overlay(home.path(), &source, &BTreeMap::new(), &[])
+        render_context_catalog_overlay(home.path(), &source, &BTreeMap::new(), &Default::default())
             .unwrap()
             .is_none()
     );
     assert_eq!(
-        prepare_context_catalog_overlay(home.path(), &source, &BTreeMap::new(), &[]).unwrap(),
+        prepare_context_catalog_overlay(
+            home.path(),
+            &source,
+            &BTreeMap::new(),
+            &Default::default()
+        )
+        .unwrap(),
         source
     );
     assert!(!home.path().join("model-catalogs").exists());
@@ -4001,7 +4065,10 @@ fn custom_context_overlay_required_errors_do_not_offer_budget_recovery() {
     });
     let mut differently_cased = candidate.clone();
     differently_cased["slug"] = json!("ROUTE/MODEL");
-    let required = vec!["route/model".into()];
+    let required = RequiredCatalogModels {
+        models: vec!["route/model".into()],
+        ..Default::default()
+    };
     let policies = BTreeMap::from([(
         "ROUTE/MODEL".into(),
         crate::config::ModelContextConfig {
@@ -4104,7 +4171,8 @@ fn model_context_projection_restores_cache_and_explicit_overrides_legacy() {
     assert_eq!(trusted["max_context_window"], 872000);
     let mut native_large = json!({"slug":"official", "context_window":1000000, "max_context_window":1000000, "effective_context_window_percent":95, "codey_context_source":"official_catalog"});
     prepare_cached_context_window(&mut native_large);
-    assert_eq!(native_large["context_window"], 1000000);
+    assert_eq!(native_large["context_window"], 400_000);
+    assert_eq!(native_large["max_context_window"], 1_000_000);
     assert_eq!(native_large["effective_context_window_percent"], 95);
     let mut legacy_override = json!({ "slug": "route/legacy", "codey_source": "third_party", "context_window": 1000000, "max_context_window": 1000000, "effective_context_window_percent": 100, "auto_compact_token_limit": null, "codey_context_source": "legacy_1m" });
     prepare_cached_context_window(&mut legacy_override);
@@ -4149,6 +4217,7 @@ fn plugin_context_defaults_yield_to_users_and_restore_after_override_removal() {
     apply_overrides_to_models(
         &mut models,
         CatalogOverrides {
+            speed_tiers: None,
             plugin_contexts: &plugin,
             contexts: &empty,
             reasoning_efforts: &reasoning,
@@ -4161,6 +4230,7 @@ fn plugin_context_defaults_yield_to_users_and_restore_after_override_removal() {
     apply_overrides_to_models(
         &mut models,
         CatalogOverrides {
+            speed_tiers: None,
             plugin_contexts: &plugin,
             contexts: &user,
             reasoning_efforts: &reasoning,
@@ -4173,6 +4243,7 @@ fn plugin_context_defaults_yield_to_users_and_restore_after_override_removal() {
     apply_overrides_to_models(
         &mut models,
         CatalogOverrides {
+            speed_tiers: None,
             plugin_contexts: &plugin,
             contexts: &empty,
             reasoning_efforts: &reasoning,

@@ -57,7 +57,7 @@ const MAX_JWT_PAYLOAD_BYTES: usize = 64 * 1024;
 const REFRESH_BEFORE_ACTIVATE_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 /// Access tokens that expire within this margin are refreshed before use, so a
 /// request never starts on a token that is about to lapse.
-const TOKEN_REFRESH_MARGIN_SECONDS: u64 = 5 * 60;
+pub(crate) const TOKEN_REFRESH_MARGIN_SECONDS: u64 = 5 * 60;
 /// Same bound as the local router's proxied upstream clients: a handful of
 /// account proxies keep their TLS pools warm; a rare flood of new addresses
 /// just drops the older pools.
@@ -128,6 +128,9 @@ impl SiwcCredential {
     pub fn needs_refresh(&self, now_unix_seconds: u64, margin_seconds: u64) -> bool {
         if self.expires_at == 0 {
             return true;
+        }
+        if self.refresh_token.trim().is_empty() {
+            return false;
         }
         if self.expires_at <= now_unix_seconds.saturating_add(margin_seconds) {
             return true;
@@ -476,7 +479,7 @@ fn string_claim(claims: &Value, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn chatgpt_account_id_from_claims(claims: &Value) -> Option<String> {
+pub(crate) fn chatgpt_account_id_from_claims(claims: &Value) -> Option<String> {
     claims
         .get("https://api.openai.com/auth")
         .and_then(|auth| string_claim(auth, "chatgpt_account_id"))
@@ -517,6 +520,7 @@ pub(crate) fn jwt_claims(token: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+#[cfg(test)]
 pub(crate) fn access_token_issued_at(token: &str) -> Option<u64> {
     jwt_claims(token)?.get("iat").and_then(Value::as_u64)
 }
@@ -859,7 +863,15 @@ impl OfficialAccountStore {
             .with_context(|| format!("找不到官方账号：{id}"))?;
         anyhow::ensure!(!record.invalid(), "官方账号已失效，无法设为默认：{id}");
         // 默认记录不可读时直接失败，保留现有登录文件。
-        self.default_account_id()?;
+        let previous_default_id = self.default_account_id()?;
+        if previous_default_id
+            .as_deref()
+            .is_some_and(|current| current != id)
+        {
+            // Codex 在运行期原地轮换当前默认账号的 auth.json；切换离开前必须在同一写锁内
+            // 回写其最新令牌，防止旧账号已轮换的 refresh_token 被随手覆盖销毁。
+            self.sync_default_from_codex_home_unlocked(codex_home)?;
+        }
         let path = codex_home.join(CODEX_AUTH_FILE_NAME);
         let bytes = serde_json::to_vec_pretty(&record.auth)?;
         if fs::read(&path).is_ok_and(|current| current == bytes) {
@@ -1275,6 +1287,46 @@ impl OfficialAccountStore {
         }
         crate::fs_util::atomic_write_private_with_parent(&path, &bytes)
             .with_context(|| format!("写入 Codex 登录信息失败：{}", path.display()))
+    }
+
+    /// 在调用方已持有 `lock_writes()` 时将 `codex_home/auth.json` 中较新的默认账号令牌回写至账号库。
+    fn sync_default_from_codex_home_unlocked(&self, codex_home: &Path) -> Result<()> {
+        let Some(mut record) = self.default_account()? else {
+            return Ok(());
+        };
+        let path = codex_home.join(CODEX_AUTH_FILE_NAME);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("读取 Codex 登录信息失败：{}", path.display()));
+            }
+        };
+        let Ok(auth) = serde_json::from_slice::<Value>(&bytes) else {
+            // 原 auth.json 已损坏时不阻止用户切换到有效账号。
+            return Ok(());
+        };
+        if !auth_is_chatgpt_login(&auth) || !record.matches_auth(&auth) || auth == record.auth {
+            return Ok(());
+        }
+        let parse_refresh = |auth: &Value| {
+            auth.get("last_refresh")
+                .and_then(Value::as_str)
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        };
+        let newer = match (parse_refresh(&auth), parse_refresh(&record.auth)) {
+            (Some(theirs), Some(mine)) => theirs >= mine,
+            _ => true,
+        };
+        if !newer {
+            return Ok(());
+        }
+        let plan_type = plan_type_from_auth(&auth);
+        record.auth = auth;
+        record.set_plan_type(plan_type.as_deref());
+        record.clear_invalid();
+        self.write(&record)
     }
 
     /// Codex refreshes tokens in place; pull a newer copy of the default
@@ -2126,29 +2178,49 @@ impl LoginSession {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct LoginSessions {
-    sessions: HashMap<String, LoginSession>,
+pub trait OAuthSessionHandle {
+    fn expired(&self) -> bool;
+    fn cancel(&self);
+    fn into_task(self) -> tokio::task::JoinHandle<()>;
 }
 
-impl LoginSessions {
-    pub fn insert(&mut self, id: String, session: LoginSession) {
+/// 统一管理官方 OAuth 与 SIWC 回调登录会话，消除两套复制粘贴的会话容器与超时清理逻辑。
+#[derive(Debug)]
+pub struct OAuthLoginSessions<S> {
+    sessions: HashMap<String, S>,
+}
+
+impl<S> Default for OAuthLoginSessions<S> {
+    fn default() -> Self {
+        Self {
+            sessions: HashMap::new(),
+        }
+    }
+}
+
+impl<S: OAuthSessionHandle> OAuthLoginSessions<S> {
+    pub fn insert(&mut self, id: String, session: S) {
         self.sessions.insert(id, session);
     }
 
-    pub fn get(&self, id: &str) -> Option<&LoginSession> {
+    pub fn get(&self, id: &str) -> Option<&S> {
         self.sessions.get(id)
     }
 
-    pub fn remove(&mut self, id: &str) -> Option<LoginSession> {
+    pub fn remove(&mut self, id: &str) -> Option<S> {
         self.sessions.remove(id)
     }
 
-    /// Aborts every pending login so a new one can claim the callback port.
-    pub fn cancel_all(&mut self) {
-        for (_, session) in self.sessions.drain() {
-            session.cancel();
-        }
+    /// Aborts every pending login and returns their join handles so callers can
+    /// await port release before rebinding the shared OAuth callback listener.
+    pub fn drain_and_abort(&mut self) -> Vec<tokio::task::JoinHandle<()>> {
+        self.sessions
+            .drain()
+            .map(|(_, session)| {
+                session.cancel();
+                session.into_task()
+            })
+            .collect()
     }
 
     pub fn remove_expired(&mut self) {
@@ -2165,6 +2237,22 @@ impl LoginSessions {
         }
     }
 }
+
+impl OAuthSessionHandle for LoginSession {
+    fn expired(&self) -> bool {
+        self.expired()
+    }
+
+    fn cancel(&self) {
+        self.cancel();
+    }
+
+    fn into_task(self) -> tokio::task::JoinHandle<()> {
+        self.task
+    }
+}
+
+pub type LoginSessions = OAuthLoginSessions<LoginSession>;
 
 struct PkcePair {
     verifier: String,
@@ -2492,45 +2580,21 @@ impl SiwcLoginSession {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct SiwcLoginSessions {
-    sessions: HashMap<String, SiwcLoginSession>,
-}
-
-impl SiwcLoginSessions {
-    pub fn insert(&mut self, id: String, session: SiwcLoginSession) {
-        self.sessions.insert(id, session);
+impl OAuthSessionHandle for SiwcLoginSession {
+    fn expired(&self) -> bool {
+        self.expired()
     }
 
-    pub fn get(&self, id: &str) -> Option<&SiwcLoginSession> {
-        self.sessions.get(id)
+    fn cancel(&self) {
+        self.cancel();
     }
 
-    pub fn remove(&mut self, id: &str) -> Option<SiwcLoginSession> {
-        self.sessions.remove(id)
-    }
-
-    /// SIWC 与 Codex 登录共用回调端口，新会话开始前必须停掉旧监听。
-    pub fn cancel_all(&mut self) {
-        for (_, session) in self.sessions.drain() {
-            session.cancel();
-        }
-    }
-
-    pub fn remove_expired(&mut self) {
-        let expired = self
-            .sessions
-            .iter()
-            .filter(|(_, session)| session.expired())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        for id in expired {
-            if let Some(session) = self.sessions.remove(&id) {
-                session.cancel();
-            }
-        }
+    fn into_task(self) -> tokio::task::JoinHandle<()> {
+        self.task
     }
 }
+
+pub type SiwcLoginSessions = OAuthLoginSessions<SiwcLoginSession>;
 
 /// 为既有账号启动 SIWC 授权。已有 SIWC 凭据时走重授权：复用签发的
 /// client_id，带 `id_token_hint` 跳过账号选择页；否则用
@@ -2848,9 +2912,8 @@ fn apply_siwc_token_response(credential: &mut SiwcCredential, payload: &Value) -
     if let Some(seconds) = payload.get("expires_in").and_then(Value::as_u64) {
         credential.expires_at = unix_timestamp().saturating_add(seconds);
     }
-    if let Some(earliest) = payload.get("earliest_refresh_at").and_then(Value::as_u64) {
-        credential.earliest_refresh_at = Some(earliest);
-    }
+    // 响应未携带 earliest_refresh_at 时必须清掉旧时间戳，否则旧过期值会让每次请求陷入无限刷新循环。
+    credential.earliest_refresh_at = payload.get("earliest_refresh_at").and_then(Value::as_u64);
     if let Some(scope) = payload.get("scope").and_then(Value::as_str) {
         credential.scopes = scope
             .split_whitespace()
@@ -3065,10 +3128,142 @@ pub(crate) fn notify_siwc_invalidated(account_id: &str) {
     }
 }
 
+static OFFICIAL_REFRESH_LOCKS: std::sync::LazyLock<
+    Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 按账号串行化 OAuth refresh token 刷新，控制面与数据面共用同一把锁，
+/// 防止轮换后的旧 refresh token 被并发再次使用。
+pub(crate) fn official_account_refresh_lock(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    OFFICIAL_REFRESH_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(account_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+type OfficialInvalidatedListener = Arc<dyn Fn(String) + Send + Sync>;
+
+static OFFICIAL_INVALIDATED_LISTENER: Mutex<Option<OfficialInvalidatedListener>> = Mutex::new(None);
+
+pub fn set_official_account_invalidated_listener(listener: Option<OfficialInvalidatedListener>) {
+    *OFFICIAL_INVALIDATED_LISTENER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = listener;
+}
+
+pub(crate) fn notify_official_account_invalidated(account_id: &str) {
+    let listener = OFFICIAL_INVALIDATED_LISTENER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(listener) = listener {
+        listener(account_id.to_string());
+    }
+}
+
+/// 数据面为非默认官方账号执行按需令牌刷新；若已被切为默认账号则跳过，
+/// 避免抢先轮换 Codex 正在维护的 refresh token。
+pub(crate) async fn refresh_non_default_account_for_router(
+    client: &reqwest::Client,
+    store: &OfficialAccountStore,
+    account_id: &str,
+    upstream_proxy: Option<&str>,
+    proxied_clients: Option<&Mutex<HashMap<String, reqwest::Client>>>,
+) -> Result<bool> {
+    let lock = official_account_refresh_lock(account_id);
+    let _guard = lock.lock().await;
+    let (default_id, record) = {
+        let store = store.clone();
+        let account_id = account_id.to_string();
+        tokio::task::spawn_blocking(
+            move || -> Result<(Option<String>, Option<OfficialAccountRecord>)> {
+                Ok((store.default_account_id()?, store.get(&account_id)?))
+            },
+        )
+        .await
+        .context("读取官方账号任务异常退出")??
+    };
+    if default_id.as_deref() == Some(account_id) {
+        return Ok(false);
+    }
+    let Some(mut record) = record else {
+        return Ok(false);
+    };
+    if let Some(reason) = record.invalid_reason() {
+        return Err(anyhow::Error::new(OfficialAccountInvalid {
+            reason: reason.to_string(),
+            detail: None,
+        }));
+    }
+    let expected = record.clone();
+    let effective_proxy = upstream_proxy
+        .map(str::trim)
+        .filter(|proxy| !proxy.is_empty())
+        .map(str::to_string)
+        .or_else(|| record.upstream_proxy.clone());
+    match refresh_if_stale_cached(
+        client,
+        &mut record,
+        effective_proxy.as_deref(),
+        proxied_clients,
+    )
+    .await
+    {
+        Ok(true) => {
+            let store = store.clone();
+            let updated = tokio::task::spawn_blocking(move || {
+                store.update_credentials_if_current(&expected, &record)
+            })
+            .await
+            .context("保存官方账号刷新凭据任务异常退出")??;
+            anyhow::ensure!(updated.is_some(), "官方账号已移除");
+            Ok(true)
+        }
+        Ok(false) => Ok(false),
+        Err(error) => {
+            if let Some(invalid) = error.downcast_ref::<OfficialAccountInvalid>() {
+                let was_invalid = expected.invalid();
+                let mut marked = expected.clone();
+                marked.mark_invalid(invalid.reason());
+                let store = store.clone();
+                let written = tokio::task::spawn_blocking(move || {
+                    store.update_credentials_if_current(&expected, &marked)
+                })
+                .await;
+                if !was_invalid && matches!(written, Ok(Ok(Some(ref updated))) if updated.invalid())
+                {
+                    notify_official_account_invalidated(account_id);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
 async fn store_sync_siwc_file(store: &OfficialAccountStore, account_id: &str) {
     let store = store.clone();
-    let account_id = account_id.to_string();
-    let _ = tokio::task::spawn_blocking(move || store.sync_siwc_file(&account_id)).await;
+    let id = account_id.to_string();
+    match tokio::task::spawn_blocking(move || store.sync_siwc_file(&id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            crate::error_log::record_failure(
+                "official_account_siwc_sync_failed",
+                "sync_siwc_file",
+                format!("{error:#}"),
+                serde_json::json!({ "accountId": account_id }),
+            );
+        }
+        Err(error) => {
+            crate::error_log::record_failure(
+                "official_account_siwc_sync_panicked",
+                "sync_siwc_file",
+                error.to_string(),
+                serde_json::json!({ "accountId": account_id }),
+            );
+        }
+    }
 }
 
 /// 停用/移除账号时撤销 SIWC 的可续期会话。返回 Err 表示远端撤销未被确认，

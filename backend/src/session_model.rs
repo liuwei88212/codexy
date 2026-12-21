@@ -52,7 +52,15 @@ pub(crate) fn valid_reasoning_effort(value: &Value) -> bool {
         || value.as_str().is_some_and(|v| {
             matches!(
                 v,
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                "none"
+                    | "minimal"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "max"
+                    | "ultra"
+                    | "persistent"
             )
         })
 }
@@ -229,47 +237,35 @@ pub(crate) fn remember_settings(
     Ok(())
 }
 
-pub(crate) fn read(home: &Path, thread_id: &str) -> Result<Value> {
-    read_saved(home, thread_id, true)
+#[derive(Default)]
+struct IndexedSessionModel {
+    provider: Option<String>,
+    conflicting_providers: bool,
+    creator_account_id: Option<String>,
+    model: Option<(String, Option<String>)>,
+    rollout: Option<PathBuf>,
 }
 
-pub(crate) fn read_for_resume(home: &Path, thread_id: &str) -> Result<Value> {
-    // 原生 resume 会把全局默认值写成设置事件，冷启动只信任确认选择和实际轮次。
-    read_saved(home, thread_id, false)
-}
-
-fn read_saved(home: &Path, thread_id: &str, include_applied_settings: bool) -> Result<Value> {
-    validate_thread_id(thread_id)?;
-    let home = home.canonicalize().context("找不到 Codex 数据目录")?;
-    let confirmed = confirmed_model(&home, thread_id)?;
-    let mut rollout = None;
-    let mut saved_model = None;
-    for path in codex_session_db_paths_from_home(&home) {
+fn read_index(home: &Path, thread_id: &str) -> Result<IndexedSessionModel> {
+    let mut index = IndexedSessionModel::default();
+    for path in codex_session_db_paths_from_home(home) {
         if !path.is_file() {
             continue;
         }
-        let path = checked_path(&home, &path)?;
+        let path = checked_path(home, &path)?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
-        let columns: Vec<String> = db
-            .prepare("SELECT name FROM pragma_table_info('threads')")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if !columns.iter().any(|c| c == "id") {
+        let columns = crate::sqlite_util::table_columns(&db, "threads")?;
+        if !columns.contains("id") {
             continue;
         }
-        let column = |name: &str| {
-            if columns.iter().any(|c| c == name) {
-                name.to_owned()
-            } else {
-                "NULL".to_owned()
-            }
-        };
+        let column = |name: &'static str| if columns.contains(name) { name } else { "NULL" };
         let sql = format!(
-            "SELECT {}, {}, {} FROM threads WHERE id=?1 LIMIT 1",
+            "SELECT {}, {}, {}, {} FROM threads WHERE id=?1 LIMIT 1",
             column("model"),
             column("model_provider"),
-            column("rollout_path")
+            column("rollout_path"),
+            column("creator_account_id")
         );
         let row = db
             .query_row(&sql, [thread_id], |row| {
@@ -277,18 +273,118 @@ fn read_saved(home: &Path, thread_id: &str, include_applied_settings: bool) -> R
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })
             .optional()?;
-        if let Some((model, saved_provider, saved_rollout)) = row {
-            if saved_model.is_none() {
-                saved_model = model
+        if let Some((model, saved_provider, saved_rollout, creator)) = row {
+            if let Some(provider) = saved_provider.as_ref().filter(|p| !p.trim().is_empty()) {
+                if let Some(indexed) = &index.provider {
+                    index.conflicting_providers |= indexed != provider;
+                    // 多份索引指向不同的创建账号时，不把任一账号当作可靠的线路提示。
+                    if index.creator_account_id.as_deref() != creator.as_deref() {
+                        index.creator_account_id = None;
+                    }
+                } else {
+                    index.provider = Some(provider.clone());
+                    index.creator_account_id = creator.filter(|id| !id.trim().is_empty());
+                }
+            }
+            if index.model.is_none() {
+                index.model = model
                     .filter(|m| !m.trim().is_empty())
                     .map(|model| (model, saved_provider));
             }
-            rollout = saved_rollout.map(|p| home.join(p)).or(rollout);
+            if let Some(path) = saved_rollout.filter(|path| !path.trim().is_empty()) {
+                let path = crate::session_transfer::resolve_rollout_path(home.join(path))?;
+                if index.rollout.as_ref().is_some_and(|prior| prior != &path) {
+                    index.conflicting_providers = true;
+                }
+                index.rollout = Some(path);
+            }
         }
     }
+    Ok(index)
+}
+
+pub(crate) fn read(home: &Path, thread_id: &str) -> Result<Value> {
+    read_saved(home, thread_id, true, None)
+}
+
+pub(crate) fn read_for_resume(home: &Path, thread_id: &str) -> Result<Value> {
+    read_for_resume_path(home, thread_id, None)
+}
+
+pub(crate) fn read_for_resume_path(
+    home: &Path,
+    thread_id: &str,
+    path: Option<&str>,
+) -> Result<Value> {
+    // 原生 resume 会把全局默认值写成设置事件，冷启动只信任确认选择和实际轮次。
+    read_saved(home, thread_id, false, path)
+}
+
+fn read_saved(
+    home: &Path,
+    thread_id: &str,
+    include_applied_settings: bool,
+    requested_path: Option<&str>,
+) -> Result<Value> {
+    validate_thread_id(thread_id)?;
+    let home = home.canonicalize().context("找不到 Codex 数据目录")?;
+    let index = read_index(&home, thread_id)?;
+    // Codex 按显式 path 优先读取历史。只有索引和请求指向同一个本地文件，才能套用旧设置。
+    if !include_applied_settings {
+        if index.conflicting_providers {
+            return Ok(json!({"status":"unmatched", "threadId":thread_id}));
+        }
+        if let Some(path) = requested_path
+            .filter(|path| !path.is_empty())
+            .map(Path::new)
+            && !(path.is_absolute()
+                && index.rollout.as_deref().is_some_and(|indexed| {
+                    // 压缩后索引或调用方可能仍持有原后缀；两边最终必须指向同一份存档。
+                    let requested = crate::session_transfer::resolve_rollout_path(path.to_owned())
+                        .and_then(|path| checked_path(&home, &path));
+                    matches!(
+                        (checked_path(&home, indexed), requested),
+                        (Ok(known), Ok(requested)) if known == requested
+                    )
+                }))
+        {
+            return Ok(json!({"status":"unmatched", "threadId":thread_id}));
+        }
+    }
+    let mut saved = read_selected_model(
+        &home,
+        thread_id,
+        include_applied_settings,
+        index.model,
+        index.rollout,
+    )?;
+    // 索引中的原始身份只用于冷恢复，不混入普通的会话模型查询。
+    if !include_applied_settings
+        && !index.conflicting_providers
+        && let Some(provider) = index.provider
+    {
+        if provider == "openai"
+            && let Some(account) = index.creator_account_id
+        {
+            saved["nativeRouteProviderId"] = crate::config::official_profile_id(&account).into();
+        }
+        saved["indexedModelProvider"] = provider.into();
+    }
+    Ok(saved)
+}
+
+fn read_selected_model(
+    home: &Path,
+    thread_id: &str,
+    include_applied_settings: bool,
+    saved_model: Option<(String, Option<String>)>,
+    rollout: Option<PathBuf>,
+) -> Result<Value> {
+    let confirmed = confirmed_model(home, thread_id)?;
     // 恢复会话会刷新数据库中的模型；最后一轮记录才是实际使用的模型。
     // 只有文件确实不存在才允许回退，权限或其他读取错误必须返回。
     let rollout = match rollout {
@@ -307,17 +403,18 @@ fn read_saved(home: &Path, thread_id: &str, include_applied_settings: bool) -> R
         Some((model, provider, effort)) => model_response(thread_id, model, provider, effort),
         None => json!({"status":"missing", "threadId":thread_id}),
     };
-    let Some(rollout) = rollout
-        .or_else(|| crate::message_delete::find_rollout_file_by_session_id(&home, thread_id))
+    let Some(rollout) =
+        rollout.or_else(|| crate::message_delete::find_rollout_file_by_session_id(home, thread_id))
     else {
         return Ok(fallback());
     };
-    let path = checked_path(&home, &rollout)?;
+    let path = checked_path(home, &rollout)?;
     let mut model = None;
     let mut session_provider = None;
     let mut identity = RolloutIdentity::default();
-    for line in BufReader::new(File::open(path)?).lines() {
-        let line = line?;
+    let mut reader = crate::session_transfer::open_rollout_reader(&path)?;
+    let mut line = String::new();
+    while crate::session_transfer::read_rollout_record(&mut reader, &mut line)? {
         let Ok(record) = serde_json::from_str::<Value>(&line) else {
             identity.require_owner()?;
             continue;
@@ -408,7 +505,7 @@ fn checked_path(home: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 #[derive(Default)]
-struct RolloutIdentity {
+pub(crate) struct RolloutIdentity {
     seen: bool,
     ancestors: HashSet<String>,
     current_session: bool,
@@ -422,7 +519,7 @@ fn own_settings(record: &Value, thread_id: &str) -> bool {
 
 impl RolloutIdentity {
     // 首条元数据确定文件归属；分叉历史随后可以包含已声明的父会话和祖先。
-    fn observe(&mut self, record: &Value, thread_id: &str) -> Result<bool> {
+    pub(crate) fn observe(&mut self, record: &Value, thread_id: &str) -> Result<bool> {
         if record["type"] != "session_meta" {
             self.require_owner()?;
             if own_settings(record, thread_id) {

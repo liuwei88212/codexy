@@ -4,6 +4,7 @@ use crate::codey_plugins::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleOutcome, LifecycleRequest, LifecycleResponse,
     LifecycleStage, has_plugins,
 };
+use crate::route_request_log::UploadProgress;
 use http_body::{Body as HttpBody, Frame};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -177,6 +178,7 @@ fn official_account_email(route: &RouteTarget) -> Option<&str> {
 }
 
 struct SignaledRequestBody {
+    progress: Arc<UploadProgress>,
     bytes: Bytes,
     cursor: usize,
     /// 已交出结束帧；按 Content-Length 结束的实现可能跳过该帧，由 Drop 补发完成信号。
@@ -205,10 +207,10 @@ impl SignaledRequestBody {
 impl Drop for SignaledRequestBody {
     fn drop(&mut self) {
         // Content-Length 已满足时 Hyper 可以直接丢弃正文，不再轮询结束帧。
-        if self.cursor == self.bytes.len() {
-            if let Some(uploaded) = self.uploaded.take() {
-                let _ = uploaded.send(());
-            }
+        if self.cursor == self.bytes.len()
+            && let Some(uploaded) = self.uploaded.take()
+        {
+            let _ = uploaded.send(());
         }
     }
 }
@@ -233,6 +235,7 @@ impl HttpBody for SignaledRequestBody {
         }
         let end = body.next_chunk_end();
         let chunk = body.bytes.slice(body.cursor..end);
+        body.progress.submitted(chunk.len());
         body.cursor = end;
         Poll::Ready(Some(Ok(Frame::data(chunk))))
     }
@@ -255,7 +258,10 @@ pub(crate) fn response_header_timeout(body_len: usize, after_upload: Duration) -
         .min(UPSTREAM_RESPONSE_TIMEOUT)
 }
 
-fn signaled_request_body(bytes: Bytes) -> (reqwest::Body, tokio::sync::oneshot::Receiver<()>) {
+fn signaled_request_body(
+    bytes: Bytes,
+    progress: Arc<UploadProgress>,
+) -> (reqwest::Body, tokio::sync::oneshot::Receiver<()>) {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     if bytes.is_empty() {
         let _ = sender.send(());
@@ -263,6 +269,7 @@ fn signaled_request_body(bytes: Bytes) -> (reqwest::Body, tokio::sync::oneshot::
     }
     (
         reqwest::Body::wrap(SignaledRequestBody {
+            progress,
             bytes,
             cursor: 0,
             ended: false,
@@ -279,6 +286,7 @@ pub(super) async fn send_for_response_headers(
     builder: reqwest::RequestBuilder,
     body: Bytes,
     header_timeout: Duration,
+    progress: Arc<UploadProgress>,
     mut on_uploaded: impl FnMut() + Send,
 ) -> std::result::Result<
     std::result::Result<reqwest::Response, reqwest::Error>,
@@ -292,8 +300,13 @@ pub(super) async fn send_for_response_headers(
         let mut builder = builder;
         for retry in 0..=3 {
             let next_builder = builder.try_clone();
-            let (payload, mut uploaded) =
-                signaled_request_body(retained_body.as_ref().expect("not uploaded").clone());
+            if retry > 0 {
+                progress.retried();
+            }
+            let (payload, mut uploaded) = signaled_request_body(
+                retained_body.as_ref().expect("not uploaded").clone(),
+                Arc::clone(&progress),
+            );
             let send = builder.body(payload).send();
             tokio::pin!(send);
             let result = tokio::select! {
@@ -312,7 +325,8 @@ pub(super) async fn send_for_response_headers(
                 }
             };
             let retryable = result.as_ref().err().is_some_and(transient_connect_error);
-            if retry == 3 || !retryable || next_builder.is_none() {
+            // 即使底层把错误归为建连失败，只要已交出部分正文，结果就不再确定。
+            if retry == 3 || !retryable || next_builder.is_none() || progress.bytes() != 0 {
                 return Ok(result);
             }
             // 仅重连尚未发送 HTTP 请求的瞬时故障；1/2/4 秒退避共用同一期限。
@@ -407,9 +421,22 @@ where
             .expect("plugin retry keeps the uploaded body")
             .clone();
         // 线路和修复逻辑仍持有明文正文及原始头，避免重试时把明文误标为 zstd。
+        let original_bytes = payload.len();
         let mut wire_headers = headers.clone();
         let payload = if plugin.is_none() {
-            encode_http_request_body(url.as_str(), &mut wire_headers, payload)
+            if payload.len() >= REQUEST_JSON_OFFLOAD_BYTES
+                && supports_http_request_compression(url.as_str(), &wire_headers)
+            {
+                // 大会话的压缩不能阻塞流式事件、心跳和其它请求。异常时仍用原文。
+                let input = payload.clone();
+                let encoded = tokio::task::spawn_blocking(move || compress_http_body(&input));
+                match await_upstream(downstream, encoded).await? {
+                    Ok(Some(bytes)) => mark_zstd_body(&mut wire_headers, bytes),
+                    _ => payload,
+                }
+            } else {
+                encode_http_request_body(url.as_str(), &mut wire_headers, payload)
+            }
         } else {
             payload
         };
@@ -432,8 +459,17 @@ where
         let result = await_upstream(downstream, async {
             // 下游取消可能让 wait_for_upstream 在首次 poll 之前结束，
             // 此时不能把未启动的发送记作一次上游尝试。
+            let progress = Arc::new(UploadProgress::default());
             if let Some(probe) = &send_probe {
                 probe.begin_upstream_attempt(transport, trigger);
+                if plugin.is_none() {
+                    probe.track_upload(
+                        original_bytes,
+                        payload.len(),
+                        payload.len() < original_bytes,
+                        Arc::clone(&progress),
+                    );
+                }
             }
             send_route_response_headers(
                 plugin,
@@ -443,6 +479,7 @@ where
                 &wire_headers,
                 payload,
                 timeout,
+                progress,
                 &mut || {
                     if !keep_uploaded_body {
                         retained_body.take();
@@ -533,6 +570,7 @@ pub(super) async fn send_route_response_headers(
     headers: &HeaderMap,
     body: Bytes,
     limit: Duration,
+    progress: Arc<UploadProgress>,
     mut on_uploaded: impl FnMut() + Send,
 ) -> std::result::Result<
     std::result::Result<reqwest::Response, reqwest::Error>,
@@ -551,28 +589,42 @@ pub(super) async fn send_route_response_headers(
             client.post(url).headers(headers.clone()),
             body,
             limit,
+            progress,
             on_uploaded,
         )
         .await
     }
 }
 
-fn encode_http_request_body(url: &str, headers: &mut HeaderMap, body: Bytes) -> Bytes {
+fn supports_http_request_compression(url: &str, headers: &HeaderMap) -> bool {
     // 只对已知支持 zstd 的官方 Codex 接口压缩，第三方和插件传输保持原契约。
-    let official = url
-        .strip_suffix("/responses/compact")
-        .or_else(|| url.strip_suffix("/responses"))
-        .is_some_and(crate::codex_provider::is_official_base_url);
-    if !official || body.len() < 1024 || headers.contains_key(CONTENT_ENCODING) {
-        return body;
-    }
-    // 压缩仅是传输优化；失败或不省空间时仍发送原 JSON，不额外重试模型请求。
-    if let Ok(encoded) = zstd::stream::encode_all(Cursor::new(body.as_ref()), 1)
-        && encoded.len() < body.len()
+    !headers.contains_key(CONTENT_ENCODING)
+        && url
+            .strip_suffix("/responses/compact")
+            .or_else(|| url.strip_suffix("/responses"))
+            .is_some_and(crate::codex_provider::is_official_base_url)
+}
+
+fn compress_http_body(body: &Bytes) -> Option<Bytes> {
+    // 失败或不省空间时仍发送原 JSON，不额外重试模型请求。
+    zstd::stream::encode_all(Cursor::new(body.as_ref()), 1)
+        .ok()
+        .filter(|encoded| encoded.len() < body.len())
+        .map(Bytes::from)
+}
+
+fn mark_zstd_body(headers: &mut HeaderMap, encoded: Bytes) -> Bytes {
+    headers.remove(reqwest::header::CONTENT_LENGTH);
+    headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+    encoded
+}
+
+fn encode_http_request_body(url: &str, headers: &mut HeaderMap, body: Bytes) -> Bytes {
+    if body.len() >= 1024
+        && supports_http_request_compression(url, headers)
+        && let Some(encoded) = compress_http_body(&body)
     {
-        headers.remove(reqwest::header::CONTENT_LENGTH);
-        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
-        return encoded.into();
+        return mark_zstd_body(headers, encoded);
     }
     body
 }
@@ -675,11 +727,8 @@ impl<D: ResponsesDownstream + ?Sized> ResponsesDownstream for LifecycleDownstrea
         self.inner
             .prepare_native_http_fallback(route, headers, body)
     }
-    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
-        self.inner.prepare_adapted_response_context(body)
-    }
-    fn remember_adapted_response(&mut self, id: &str, output: &[Value]) -> Result<()> {
-        self.inner.remember_adapted_response(id, output)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        self.inner.adapted_history()
     }
     async fn write_error(
         &mut self,
@@ -718,6 +767,26 @@ impl<D: ResponsesDownstream + ?Sized> ResponsesDownstream for LifecycleDownstrea
     async fn write_event(&mut self, event: &Value) -> Result<()> {
         observe_lifecycle_response_failure(event);
         self.inner.write_event(event).await
+    }
+    async fn write_borrowed_delta(
+        &mut self,
+        event_type: &'static str,
+        response_id: &str,
+        item_id: &str,
+        output_index: usize,
+        content_index: Option<usize>,
+        delta: &str,
+    ) -> Result<()> {
+        self.inner
+            .write_borrowed_delta(
+                event_type,
+                response_id,
+                item_id,
+                output_index,
+                content_index,
+                delta,
+            )
+            .await
     }
     async fn finish_event_stream(&mut self) -> Result<()> {
         self.inner.finish_event_stream().await
@@ -834,10 +903,20 @@ mod tests {
         );
         let mut uploaded = 0;
         let response = send_for_response_headers(
-            reqwest::Client::builder().no_proxy().build().unwrap()
-                .post(format!("http://{address}/responses")).headers(headers),
-            encoded, Duration::from_secs(5), || uploaded += 1,
-        ).await.unwrap().unwrap();
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(format!("http://{address}/responses"))
+                .headers(headers),
+            encoded,
+            Duration::from_secs(5),
+            Arc::default(),
+            || uploaded += 1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(response.status().as_u16(), 200);
         assert_eq!(uploaded, 1);
         server.await.unwrap();
@@ -875,7 +954,8 @@ mod tests {
     #[tokio::test]
     async fn upload_signal_arrives_only_after_the_body_is_consumed() {
         let payload = vec![7_u8; 40_000];
-        let (mut body, mut uploaded) = signaled_request_body(Bytes::from(payload.clone()));
+        let (mut body, mut uploaded) =
+            signaled_request_body(Bytes::from(payload.clone()), Arc::default());
         assert_eq!(
             HttpBody::size_hint(&body).exact(),
             Some(payload.len() as u64)
@@ -900,13 +980,13 @@ mod tests {
         assert_eq!(seen, payload.len());
         uploaded.try_recv().unwrap();
 
-        let (_empty, mut empty_uploaded) = signaled_request_body(Bytes::new());
+        let (_empty, mut empty_uploaded) = signaled_request_body(Bytes::new(), Arc::default());
         empty_uploaded.try_recv().unwrap();
 
         // 大于写缓冲的正文要拆成至少一块满缓冲的帧，最后一块也不得小于缓冲，
         // 否则连接会在尾部尚未写出时结束正文。
         let large = vec![9_u8; HYPER_H1_WRITE_BUFFER_BYTES * 2 + 10];
-        let (mut body, mut uploaded) = signaled_request_body(Bytes::from(large));
+        let (mut body, mut uploaded) = signaled_request_body(Bytes::from(large), Arc::default());
         let waker = futures_util::task::noop_waker();
         let mut context = std::task::Context::from_waker(&waker);
         let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut body).poll_frame(&mut context) else {
@@ -937,7 +1017,8 @@ mod tests {
     #[tokio::test]
     async fn exact_length_body_drop_signals_only_a_fully_consumed_upload() {
         for consume in [false, true] {
-            let (mut body, mut uploaded) = signaled_request_body(Bytes::from_static(b"hello"));
+            let (mut body, mut uploaded) =
+                signaled_request_body(Bytes::from_static(b"hello"), Arc::default());
             if consume {
                 let waker = futures_util::task::noop_waker();
                 let mut context = std::task::Context::from_waker(&waker);
@@ -950,10 +1031,10 @@ mod tests {
             drop(body);
             assert_eq!(uploaded.await.is_ok(), consume);
         }
-        let (mut body, uploaded) = signaled_request_body(Bytes::from(vec![
-            0;
-            HYPER_H1_WRITE_BUFFER_BYTES * 2 + 10
-        ]));
+        let (mut body, uploaded) = signaled_request_body(
+            Bytes::from(vec![0; HYPER_H1_WRITE_BUFFER_BYTES * 2 + 10]),
+            Arc::default(),
+        );
         let waker = futures_util::task::noop_waker();
         let mut context = std::task::Context::from_waker(&waker);
         assert!(matches!(
@@ -1019,6 +1100,7 @@ mod tests {
                 .post(format!("http://{address}/")),
             Bytes::from_static(b"{\"input\":\"preserved\"}"),
             Duration::from_secs(5),
+            Arc::default(),
             || {
                 permit.take();
             },
@@ -1056,6 +1138,7 @@ mod tests {
                     .post(format!("http://{address}/")),
                 Bytes::from_static(b"hello"),
                 Duration::from_secs(5),
+                Arc::default(),
                 || {},
             )
             .await
@@ -1099,6 +1182,7 @@ mod tests {
             client.post(format!("http://{address}/")),
             Bytes::from_static(b"{\"input\":\"hello\"}"),
             Duration::from_secs(5),
+            Arc::default(),
             || retain_compact_request_budget(&mut permit, 0),
         );
         tokio::pin!(send);

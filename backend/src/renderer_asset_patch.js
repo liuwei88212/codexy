@@ -366,8 +366,471 @@
     const factory = factories[0][0];
     return patched.replace(factory, () => factory.replace("serviceTier:null", "serviceTier:{value:`default`}"));
   };
-  const patchCodexRendererAsset = (source) => {
+  const patchReadingParagraph = (source) => {
     let patched = source;
+    if (
+      !source.includes("/*codey-reading-paragraph*/")
+      && source.includes("routeBookmark:{scrollTop:")
+      && source.includes("?.hasSaved()")
+      && source.includes("data-content-search-unit-key")
+      && source.includes("threadScroll.restore")
+    ) {
+      // 文件或浏览器标签页改变宽度后，消息顶部不再代表正在阅读的段落（#69033、#68054）。
+      // 只扩展离开页面时保存的书签，复用原有测量值，不保留节点和正文。两端必须同时匹配。
+      const saved = replaceUniqueRendererGate(
+        patched,
+        /(\?\.hasSaved\(\)\|\|0===[$\w]+\.clientHeight\?null:\{passage:[$\w]+\?null:)([$\w]+\([$\w]+,[$\w]+\))(?=\}\})/g,
+        (_match, head, call) => `${head}/*codey-reading-paragraph*/(passage=>{
+          const element=passage?.element,message=passage?.routeBookmark?.message;
+          if(message&&element?.localName==="p"){
+            const unit=element.closest("[data-content-search-unit-key]");
+            if(!unit)return passage;
+            const index=Array.prototype.indexOf.call(unit.getElementsByTagName("p"),element);
+            if(index>=0)message.codeyParagraph={index,length:element.textContent.length,offset:passage.viewportOffsetPx};
+          }
+          return passage;
+        })(${call})`,
+        "save reading paragraph",
+      );
+      if (saved !== patched) {
+        const restored = replaceUniqueRendererGate(
+          saved,
+          /(let\{message:(?<message>[$\w]+),scrollTop:[$\w]+\}=(?<passage>[$\w]+)\.routeBookmark,(?<unit>[$\w]+)=\k<message>&&[$\w]+\.querySelector\([^;]{1,140}\);if\(null==\k<unit>\|\|null==\k<message>\)return [^;]{1,100};\k<passage>\.element=\k<unit>,\k<passage>\.viewportOffsetPx=\k<message>\.viewportOffsetPx)(?=\})/g,
+          (original, _head, message, passage, unit) => `${original};{
+            const saved=${message}.codeyParagraph;
+            if(saved){
+              const paragraph=${unit}.getElementsByTagName("p")[saved.index];
+              if(paragraph?.textContent.length===saved.length){
+                ${passage}.element=paragraph;
+                ${passage}.viewportOffsetPx=saved.offset;
+              }
+            }
+          }`,
+          "restore reading paragraph",
+        );
+        if (restored !== saved) patched = restored;
+      }
+    }
+    return patched;
+  };
+  // 新版按数字拆包；Rust 离线扫描与页面改写共用同一份前置条件，不按固定数字猜测资源。
+  const numericPatchRules = /*codey-renderer-patch-rules*/[
+    { "allOf": ["modelSettingsPersistAsDefault:","userSavedReasoningEffort:","draftModelSettings:","isNewThreadDraft:"] },
+    { "allOf": ["isManuallyChanged:!1,modelSettings:null,serviceTier:null"] },
+    { "allOf": ["submitDisabledReasons:","CodexComposerAdapter","resolvedHostId:","let{agentMode:"] },
+    { "allOf": ["CheckoutPersonalWebviewHost","isPrewarm:!0"] },
+    { "allOf": ["Desktop host did not provide its AppServerManager service"] },
+    { "allOf": [".interruptConversation(","\"user-stop\":\"system\""] },
+    { "allOf": ["useUserMessageAdmission:",".sendFollowUpMessage("] },
+    { "allOf": ["onRequestDispatched:",".startTurn("] },
+    { "allOf": ["sourceWorkspaceRoot:",".getThreadExecutionState(","reasoningEffort:","?.latestReasoningEffort??null","forkConversationActions."] },
+    { "allOf": ["includeUltraReasoningEffort:","teamCatalog:","1186680773"] },
+    { "allOf": ["supportsIndependentSpeedModes","ultrafast_mode","\"default-service-tier\""] },
+    { "allOf": [".tierUnavailable(",".serviceTiers?.find("] },
+    { "allOf": ["={serviceTierAccess:",",isLoading:","isPending:"] },
+    { "allOf": ["\"renderer_workload_snapshot\"",".collectAppStateSnapshot("] },
+    { "allOf": ["activeInteractions=new Map","beginCpuSampling","this.heartbeatTimer=setInterval("] },
+    { "allOf": ["setAppHost:function(","setAppServices:function("] },
+    { "allOf": [".appServices.customAvatars.load()","\"custom-avatars\""] },
+    { "allOf": ["routeBookmark:{scrollTop:","?.hasSaved()","data-content-search-unit-key","threadScroll.restore"] },
+    { "allOf": ["isWaitingForFallback:","catalogDefaultModel:","catalogModels:"] },
+    { "allOf": ["defaultModel?.defaultReasoningEffort??\"medium\"","supportedReasoningEfforts?.map(","userSavedReasoningEffort:"] }
+  ]/*end-codey-renderer-patch-rules*/;
+  const numericDraftFactoryPattern = /=(?:\(0,[$\w]+\.[\w$]+\)|[$\w]+\.[\w$]+)\([$\w]+\.[\w$]+,[$\w]+=>\(\{isManuallyChanged:!1,modelSettings:null,serviceTier:null\}\)\)/g;
+  // 把未手动选择的新草稿的推理强度初值换成 medium；管理员下发的新会话设置和
+  // 草稿内的手动选择保持原样。返回改写后的源码；无法唯一识别时返回匹配次数。
+  const patchNumericDraftReasoningEffort = (source) => {
+    const hooks = [...source.matchAll(
+      /function [$A-Z_a-z][$\w]*\(([$A-Z_a-z][$\w]*)\)\{(?:var [$\w,]+;)?let (?:[$A-Z_a-z][$\w]*,)*[$A-Z_a-z][$\w]*=\(0,[$A-Z_a-z][$\w]*\.c\)\(\d+\),\{((?=[^{}]*\bmanagedNewThreadModelSettings:)(?=[^{}]*\bdraftModelSettings:)(?=[^{}]*\bisNewThreadDraft:)[^{}]*)\}=\1,/g,
+    )];
+    if (hooks.length !== 1) return hooks.length;
+    const hook = hooks[0];
+    const bindings = Object.fromEntries(hook[2].split(",").map((entry) => entry.split(":")));
+    const managed = bindings.managedNewThreadModelSettings;
+    const draft = bindings.draftModelSettings;
+    const isDraft = bindings.isNewThreadDraft;
+    if (![managed, draft, isDraft].every((binding) => /^[$A-Z_a-z][$\w]*$/.test(binding ?? ""))) return 0;
+    const hookEnd = source.indexOf("}function ", hook.index + hook[0].length);
+    if (hookEnd < 0) return 0;
+    const scope = source.slice(hook.index, hookEnd);
+    const calls = [...scope.matchAll(/((?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*))\(\{userSavedModelString:/g)];
+    if (calls.length !== 1) return calls.length;
+    const resolver = calls[0][1];
+    const call = `${resolver}({userSavedModelString:`;
+    const callStart = source.indexOf(call, hook.index);
+    const nextCall = callStart < 0 ? -1 : source.indexOf(call, callStart + 1);
+    if (callStart < 0 || callStart > hookEnd || (nextCall >= 0 && nextCall < hookEnd)) return 0;
+    // 参数里含有对象展开，按括号配对找到调用结尾。
+    const argsStart = callStart + resolver.length + 1;
+    let depth = 0;
+    let argsEnd = -1;
+    for (let index = argsStart; index < hookEnd; index += 1) {
+      const char = source[index];
+      if (char === "{" || char === "(" || char === "[") depth += 1;
+      else if (char === "}" || char === ")" || char === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          argsEnd = index + 1;
+          break;
+        }
+      }
+    }
+    if (argsEnd < 0 || source[argsEnd] !== ")") return 0;
+    const args = source.slice(argsStart, argsEnd);
+    // 模型不在目录中时沿用原生结果，模型不支持 medium 时由原生解析器回退。
+    const replacement = `/*codey-new-thread-draft-defaults*/((__codeyArgs,__codeyResolved=${resolver}(__codeyArgs))=>${isDraft}&&${draft}==null&&${managed}==null&&__codeyArgs.listModelsData?.models?.some(e=>e.model===__codeyResolved.model)?${resolver}({...__codeyArgs,userSavedModelString:__codeyResolved.model,userSavedReasoningEffort:\`medium\`}):__codeyResolved)(${args})`;
+    return source.slice(0, callStart) + replacement + source.slice(argsEnd + 1);
+  };
+  const patchNumericDraftDefaults = (source) => {
+    const name = "new thread draft defaults";
+    if (source.includes("/*codey-new-thread-draft-defaults*/")
+      || activeRendererPatchFailures?.has(name)) return source;
+    const patched = patchNumericDraftReasoningEffort(source);
+    if (typeof patched !== "string") return recordIncompatibleRendererGate(source, name, patched);
+    return patched;
+  };
+  // 同一入口也负责远程宿主。沿用 Codex 获取客户端时的 hostId，不按 RPC 对象的身份推断。
+  const hostedTurnCall = (host) => `("local"===${host}&&globalThis.__codeyModelWhitelistPatch?.hostedTurnCall||((t,m,...a)=>t[m](...a)))`;
+  const hostedFollowUpSend = /(let (?<rpc>[$\w]+)=[$\w]+\.[\w$]+\([$\w]+,(?<host>[$\w]+)\),[^;]{1,120}?await \k<rpc>\.getFollowUpContext\([^;]{1,80};return [^;]{1,100}?await )\k<rpc>\.sendFollowUpMessage\((?=[$\w]+,\{\.\.\.[$\w]+,useUserMessageAdmission:)/g;
+  const hostedFollowUpSendAnchor = /\.sendFollowUpMessage\([$A-Z_a-z][$\w]*,\{\.\.\.[$A-Z_a-z][$\w]*,useUserMessageAdmission:/;
+  const hostedTurnStart = /(let (?<rpc>[$\w]+)=[$\w]+\.[\w$]+\([$\w]+,(?<host>[$\w]+)\),[^;]{1,120}?await \k<rpc>\.getFollowUpContext\([^;]{1,140};return await )\k<rpc>\.startTurn\((?=[$\w]+,\{\.\.\.(?<options>[$\w]+),context:\{\.\.\.\k<options>\.context,onRequestDispatched:)/g;
+  const hostedTurnStartAnchor = /\.startTurn\([$A-Z_a-z][$\w]*,\{\.\.\.[$A-Z_a-z][$\w]*,context:\{\.\.\.[$A-Z_a-z][$\w]*\.context,onRequestDispatched:/;
+  const patchComposerQuotaGates = (patched, source) => {
+    if (
+      source.includes("CodexComposerAdapter")
+      && source.includes("let{agentMode:")
+      && source.includes("resolvedHostId:")
+      && source.includes("submitDisabledReasons:")
+      && !source.includes("/*codey-local-quota-gate*/")
+    ) {
+      // Codex 26.1120 起把 usage-limit 与 reserve-limit 合并进共享额度原因原子，
+      // 经 let 变量汇总进 submitDisabledReasons。仅在本机允许第三方线路发送时清空
+      // 该额度原因，保留共享订阅、其他禁用原因与 React Compiler 缓存失效。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<prefix>\{activeMode:(?<mode>[$A-Z_a-z][$\w]*),modelSettings:[\s\S]{0,16000}?resolvedHostId:(?<host>[$A-Z_a-z][$\w]*),[\s\S]{0,16000}?)(?<reasons>let [$A-Z_a-z][$\w]*=(?:void 0!==[$A-Z_a-z][$\w]*&&)?[$A-Z_a-z][$\w]*&&[`"]caller-disabled[`"][\s\S]{0,2400}?\[(?:(?:[$A-Z_a-z][$\w]*|![01]|null|void 0),)+(?<quota>[$A-Z_a-z][$\w]*)\]\.filter\(Boolean\)[\s\S]{0,8000}?submitDisabledReasons:[$A-Z_a-z][$\w]*,)/g,
+        (...args) => {
+          const { prefix, reasons, host, mode, quota } = args.at(-1);
+          return `${prefix}/*codey-local-quota-gate*/if(${quota}&&(()=>{try{return globalThis.__codeyQuotaUnlock?.allowsLocalSend?.({hostId:${host},model:${mode}?.settings?.model})===true}catch{return false}})())${quota}="";${reasons}`;
+        },
+        "local third-party composer quota",
+      );
+    }
+    return patched;
+  };
+  const patchNumericRendererAsset = (source) => {
+    if (!numericPatchRules.some(rule => rule.allOf.every(anchor => source.includes(anchor)))) return source;
+    let patched = source;
+    if (source.includes("isNewThreadDraft:")
+      && source.includes("modelSettingsPersistAsDefault:")
+      && source.includes("userSavedReasoningEffort:")
+      && source.includes("draftModelSettings:")) {
+      patched = patchNumericDraftDefaults(patched);
+    }
+    if (
+      !source.includes("/*codey-supported-reasoning-clamp*/")
+      && source.includes("isWaitingForFallback:")
+      && source.includes("catalogDefaultModel:")
+      && source.includes("catalogModels:")
+    ) {
+      // 草稿与内存覆盖合并后可能残留上个模型的 reasoningEffort（如 none / minimal），
+      // 仅在目录明确列出非空 supportedReasoningEfforts 且不包含当前档位时收敛（#68120）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /let (?<optsDecl>[$A-Z_a-z][$\w]*=[$A-Z_a-z][$\w]*\?\.options),(?<resolved>[$A-Z_a-z][$\w]*)=(?<resolvedExpr>(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\([$A-Z_a-z][$\w]*,(?<listData>[$A-Z_a-z][$\w]*),(?<baseSettings>[$A-Z_a-z][$\w]*)\)\?\?\k<baseSettings>),(?<modelsVar>[$A-Z_a-z][$\w]*)=\k<listData>\?\.models,/g,
+        (...args) => {
+          const { optsDecl, resolved, resolvedExpr, listData, modelsVar } = args.at(-1);
+          return `let ${optsDecl},${resolved}=/*codey-supported-reasoning-clamp*/((__r,__ms)=>{if(null==__r?.reasoningEffort)return __r;let __m=__ms?.find(__x=>__x.model===__r.model),__s=__m?.supportedReasoningEfforts;if(!(__s?.length>0)||__s.some(__x=>__x.reasoningEffort===__r.reasoningEffort))return __r;let __d=__m.defaultReasoningEffort;return{...__r,reasoningEffort:null!=__d&&__s.some(__x=>__x.reasoningEffort===__d)?__d:__s.some(__x=>"medium"===__x.reasoningEffort)?"medium":__s[0].reasoningEffort}})(${resolvedExpr},${listData}?.models),${modelsVar}=${listData}?.models,`;
+        },
+        "model settings supported reasoning clamp",
+      );
+    }
+    if (
+      !source.includes("/*codey-saved-reasoning-fallback-clamp*/")
+      && source.includes("defaultModel?.defaultReasoningEffort??\"medium\"")
+      && source.includes("supportedReasoningEfforts?.map(")
+      && source.includes("userSavedReasoningEffort:")
+    ) {
+      // 模型已命中目录但缺少有效默认档位时，禁止回退到不受支持的已保存 reasoningEffort（#68120）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<head>function\(\{userSavedModelString:[$A-Z_a-z][$\w]*,userSavedReasoningEffort:(?<rEff>[$A-Z_a-z][$\w]*),listModelsData:(?<lData>[$A-Z_a-z][$\w]*)\}\)\{let (?<mObj>[$A-Z_a-z][$\w]*)=[\s\S]{0,180}?,(?<supp>[$A-Z_a-z][$\w]*)=\k<mObj>\?\.supportedReasoningEfforts\?\.map\([$A-Z_a-z][$\w]*=>[$A-Z_a-z][$\w]*\.reasoningEffort\),)(?<picked>[$A-Z_a-z][$\w]*)=null!=\k<rEff>&&null!=\k<supp>&&\k<supp>\.includes\(\k<rEff>\)\?\k<rEff>:\k<mObj>\?\.defaultReasoningEffort;return\{model:(?<modelExpr>[^,]+),reasoningEffort:\k<picked>\?\?\k<rEff>\?\?\k<lData>\?\.defaultModel\?\.defaultReasoningEffort\?\?"medium"(?<tail>,profile:null,isLoading:!1\}\})/g,
+        (...args) => {
+          const { head, rEff, lData, mObj, supp, picked, modelExpr, tail } = args.at(-1);
+          return `${head}${picked}=/*codey-saved-reasoning-fallback-clamp*/null!=${rEff}&&null!=${supp}&&${supp}.includes(${rEff})?${rEff}:null!=${mObj}?.defaultReasoningEffort&&(!${supp}?.length||${supp}.includes(${mObj}.defaultReasoningEffort))?${mObj}.defaultReasoningEffort:${supp}?.length?${supp}.includes("medium")?"medium":${supp}[0]:void 0;return{model:${modelExpr},reasoningEffort:${picked}??(${supp}?.length?${supp}[0]:${rEff})??${lData}?.defaultModel?.defaultReasoningEffort??"medium"${tail}`;
+        },
+        "saved reasoning effort supported clamp",
+      );
+    }
+    if (
+      source.includes("setAppHost:function(")
+      && source.includes("setAppServices:function(")
+      && !source.includes("/*codey-app-services-bootstrap*/")
+    ) {
+      // 入口模块在桌面宿主注入 appServices 时第一时间导出引用，供正常退出与输入防超时共用。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(setAppServices:function\(([$A-Z_a-z][$\w]*)\)\{)/g,
+        (_match, head, arg) => `${head}/*codey-app-services-bootstrap*/globalThis.__codeyAppServices=${arg};`,
+        "desktop appServices bootstrap export",
+      );
+    }
+    if (source.includes("isManuallyChanged:!1,modelSettings:null,serviceTier:null")) {
+      patched = replaceUniqueRendererGate(
+        patched,
+        numericDraftFactoryPattern,
+        (factory) => factory.replace("serviceTier:null", "serviceTier:{value:`default`}"),
+        "new thread draft speed default",
+      );
+    }
+    patched = patchComposerQuotaGates(patched, source);
+    if (
+      source.includes("Desktop host did not provide its AppServerManager service")
+      && !source.includes("__codeyAppServerManagerHosted")
+    ) {
+      // AppServerManager 运行在桌面宿主进程，页面只拿到 RPC 存根：登记托管标记与
+      // 活跃宿主 RPC 客户端，供诊断及 MCP 热刷新直连使用。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(if\(null==[$A-Z_a-z][$\w]*\)throw Error\("Desktop host did not provide its AppServerManager service"\);)/g,
+        (_match, check) => `${check}globalThis.__codeyAppServerManagerHosted=true;`,
+        "hosted app server manager marker",
+      );
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(let [$\w]+=\{hostId:(?<host>[$\w]+),rpc:(?<rpc>[$\w]+),(?:[^{};]*,)?directPortGeneration:[$\w]+(?:,[^{};]*)?\};)/g,
+        (...args) => {
+          const [, decl] = args;
+          const { host, rpc } = args.at(-1);
+          return `${decl}(globalThis.__codeyAppServerRequestClients??(globalThis.__codeyAppServerRequestClients=new Map)).set(${host},${rpc});`;
+        },
+        "hosted app server rpc client register",
+      );
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(=\((?<host>[$\w]+),(?<state>[$\w]+),[$\w]+\)=>\{let (?<prev>[$\w]+)=\k<state>\.connection;\k<state>\.connection=null,)/g,
+        (...args) => {
+          const [, prefix] = args;
+          const { host, prev } = args.at(-1);
+          return `${prefix}null!=${prev}?.client&&globalThis.__codeyAppServerRequestClients?.get?.(${host})===${prev}.client&&globalThis.__codeyAppServerRequestClients?.delete?.(${host}),`;
+        },
+        "hosted app server rpc client cleanup",
+      );
+    }
+    // 宿主托管时输入框发送与停止经 RPC 存根直达宿主：交由模型请求校验接管跨线路交接与中断。
+    if (!source.includes("__codeyModelWhitelistPatch?.hostedTurnCall")
+      && source.includes(".sendFollowUpMessage(")
+      && hostedFollowUpSendAnchor.test(source)) {
+      patched = replaceUniqueRendererGate(
+        patched,
+        hostedFollowUpSend,
+        (_match, head, rpc, host) => `${head}${hostedTurnCall(host)}(${rpc},"sendFollowUpMessage",`,
+        "hosted follow-up portable handoff",
+      );
+    }
+    if (!source.includes("__codeyModelWhitelistPatch?.hostedTurnCall")
+      && source.includes(".startTurn(")
+      && hostedTurnStartAnchor.test(source)) {
+      patched = replaceUniqueRendererGate(
+        patched,
+        hostedTurnStart,
+        (_match, head, rpc, host) => `${head}${hostedTurnCall(host)}(${rpc},"startTurn",`,
+        "hosted turn start portable handoff",
+      );
+    }
+    if (!source.includes("/*codey-fork-effort*/")
+      && source.includes("forkConversationActions.")
+      && source.includes("sourceWorkspaceRoot:")
+      && source.includes("?.latestReasoningEffort??null")
+      && source.includes(".getThreadExecutionState(")) {
+      // 只处理从会话菜单创建分支时的继承值，不动从指定轮次分支或显式传入的设置。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /((?:let |,)(?<state>[$\w]+)=await (?<rpc>[$\w]+)\.getThreadExecutionState\((?<thread>[$\w]+)\),[$\w]+=await [$\w]+\.[\w$]+\([$\w]+,(?<host>[$\w]+),\{sourceConversationId:\k<thread>,cwd:[^{};]{1,240},collaborationMode:[$\w]+,model:\k<state>\?\.latestModel\|\|void 0,reasoningEffort:)(?<effort>\k<state>\?\.latestReasoningEffort\?\?null)(?=\}\))/g,
+        (...args) => {
+          const { state, rpc, thread, host, effort } = args.at(-1);
+          return `${args[1]}/*codey-fork-effort*/await(globalThis.__codeyModelWhitelistPatch?.hostedForkEffort?.(${rpc},${host},${thread},${state})??${effort})`;
+        },
+        "local fork reasoning after manual compaction",
+      );
+    }
+    if (!source.includes("/*codey-hosted-interrupt*/")
+      && source.includes(".interruptConversation(")
+      && source.includes("\"user-stop\":\"system\"")) {
+      patched = replaceUniqueRendererGate(
+        patched,
+        /await \(([$\w]+\?\?[$\w]+\.[\w$]+\([$\w]+,)([$\w]+\?\?[$\w]+\.get\([$\w]+\.[\w$]+,[$\w]+\))\)\)\.interruptConversation\(([$\w]+,"user"===[$\w]+\?"user-stop":"system",[$\w]+)\)/g,
+        (_match, client, host, args) =>
+          `await /*codey-hosted-interrupt*/((__host)=>${hostedTurnCall("__host")}(${client}__host),"interruptConversation",${args}))(${host})`,
+        "hosted turn interrupt portable handoff",
+      );
+    }
+    if (
+      !source.includes("/*codey-third-party-ultra*/") &&
+      source.includes("includeUltraReasoningEffort:") &&
+      source.includes("teamCatalog:") &&
+      source.includes("1186680773") &&
+      source.includes("model_catalog_json")
+    ) {
+      // 第三方线路按模型目录显示 Ultra，保留调用方和用户的推理等级设置。
+      // 宿主服务 chunk 不含 teamCatalog 模型目录查询，不在此改写。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<prefix>\(\{[^{}]*\bincludeUltraReasoningEffort\s*:\s*(?<ultra>[$A-Z_a-z][$\w]*)(?:=!0)?[^{}]*\}\s*,\s*\{[^{}]*\bget\s*:\s*(?<get>[$A-Z_a-z][$\w]*)[^{}]*\}\)\s*=>\s*\{[\s\S]{0,2400}?\.sendRequest\(\s*["'`]model\/list["'`]\s*,\s*\{modelProvider:(?<prov>[$A-Z_a-z][$\w]*),[\s\S]{0,900}?\bautoModesEnabled:![$\w.]+\([$\w]+\)&&!(?<customCfg>[$A-Z_a-z][$\w]*),[\s\S]{0,260}?\bincludeUltraReasoningEffort\s*:\s*\k<ultra>\s*&&\s*)(?<gate>\k<get>\(\s*[$A-Z_a-z][$\w]*(?:\.[$A-Z_a-z][$\w]*)?\s*,\s*(?<quote>["'`])1186680773\k<quote>\s*\))/g,
+        (...args) => {
+          const { prefix, prov, customCfg, gate } = args.at(-1);
+          return `${prefix}(null!=${prov}||${customCfg}||${gate})/*codey-third-party-ultra*/`;
+        },
+        "third-party Ultra reasoning",
+      );
+    }
+    if (
+      !source.includes("/*codey-hosted-model-list*/") &&
+      source.includes("includeUltraReasoningEffort:") &&
+      source.includes("teamCatalog:") &&
+      source.includes("1186680773") &&
+      source.includes("model/list")
+    ) {
+      // 宿主托管 AppServerManager 时 model/list 经 RPC 存根直达宿主；
+      // 在查询函数出口同步改写本地目录结果，避免用未带线路前缀的原生列表覆盖模型展示。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(?<prefix>\(\{(?=[^{}]*\bhostId\s*:\s*(?<host>[$A-Z_a-z][$\w]*))(?=[^{}]*\bteamCatalog\s*:\s*(?<team>[$A-Z_a-z][$\w]*))[^{}]*\bincludeUltraReasoningEffort\s*:[^{}]*\}\s*,\s*\{[^{}]*\}\)\s*=>\s*\{[\s\S]{0,2400}?\bqueryFn\s*:\s*)(?<queryFn>async\s*(?:\(\{[^{}]*\}\)|[$A-Z_a-z][$\w]*)\s*=>\s*\{[\s\S]{0,1200}?\.sendRequest\(\s*(?<quote>["'`])model\/list\k<quote>[\s\S]{0,600}?\})(?=\s*,\s*select\s*:)/g,
+        (...args) => {
+          const { prefix, host, team, queryFn } = args.at(-1);
+          return `${prefix}/*codey-hosted-model-list*/(...__codeyArgs)=>(${queryFn})(...__codeyArgs).then(__codeyRes=>null==${team}?globalThis.__codeyModelWhitelistPatch?.rewriteIncomingResult?.("model/list",__codeyRes,${host})??__codeyRes:__codeyRes)`;
+        },
+        "hosted model list query rewrite",
+      );
+    }
+    if (
+      source.includes("supportsIndependentSpeedModes") &&
+      source.includes("ultrafast_mode") &&
+      source.includes("\"default-service-tier\"") &&
+      !source.includes("/*codey-service-tier-access*/")
+    ) {
+      // Picker, saved defaults and request preparation follow Codey's route
+      // catalog. Only the thread tools need the original host-policy predicate.
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(function(?:\s+[$A-Z_a-z][$\w]*)?\(([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*))\)\{(?=if\(null==\2\|\|(?:\2===[$A-Z_a-z][$\w]*|[$A-Z_a-z][$\w]*===\2|"default"===\2|\2==="default")\)return!0;if\(null==\3\)return!1;let ([$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\(\2\);return"flex"===\2\|\|\3\[\4\?\?"fast"\])/g,
+        (_, head) => `${head},__codeyCheckPolicy=!1){/*codey-service-tier-access*/if(!0!==__codeyCheckPolicy)return!0;`,
+        "service tier access",
+      );
+    }
+    if (source.includes(".tierUnavailable(")
+      && source.includes(".serviceTiers?.find(")
+      && !source.includes("/*codey-thread-speed*/")) {
+      // create_thread and set_thread_speed compare the actual policy with
+      // a copy with one flag disabled. Opt both calls into the native check.
+      const rewriteThreadSpeedComparison = (_, prefix, _item, _module, call, actual, disabled) =>
+        `${prefix}/*codey-thread-speed*/${call}${actual},!0)&&!${call}${disabled},!0)`;
+      patched = replaceUniqueRendererGate(
+        patched,
+        [
+          {
+            pattern: /(\.serviceTiers\?\.find\(([$A-Z_a-z][$\w]*)=>([$A-Z_a-z][$\w]*)\.[$A-Z_a-z][$\w]*\(\2\.id,\2\.name\)===[$A-Z_a-z][$\w]*&&)(\3\.[$A-Z_a-z][$\w]*\(\2\.id,)([$A-Z_a-z][$\w]*)\)&&!\4([$A-Z_a-z][$\w]*)\)(?=\))/g,
+            replacement: rewriteThreadSpeedComparison,
+          },
+          {
+            pattern: /(\.serviceTiers\?\.find\(([$A-Z_a-z][$\w]*)=>\(0,([$A-Z_a-z][$\w]*)\.[$A-Z_a-z][$\w]*\)\(\2\.id,\2\.name\)===[$A-Z_a-z][$\w]*&&)(\(0,\3\.[$A-Z_a-z][$\w]*\)\(\2\.id,)([$A-Z_a-z][$\w]*)\)&&!\4([$A-Z_a-z][$\w]*)\)(?=\))/g,
+            replacement: rewriteThreadSpeedComparison,
+          },
+        ],
+        null,
+        "thread speed comparison",
+      );
+    }
+    if (source.includes("={serviceTierAccess:")
+      && source.includes(",isLoading:")
+      && source.includes("isPending:")
+      && !source.includes("/*codey-service-tier-state*/")
+      && /=\{serviceTierAccess:[$A-Z_a-z][$\w]*,isLoading:[$A-Z_a-z][$\w]*[,}]/.test(source)) {
+      // Keep catalog controls for API keys and pending requirements. Match
+      // the policy calculation, not other objects carrying the same fields.
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(\b[$A-Z_a-z][$\w]*=)[$A-Z_a-z][$\w]*&&!([$A-Z_a-z][$\w]*)&&null!=([$A-Z_a-z][$\w]*)\?(?:\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)|[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*)\(\3\):null(?=(?:(?!\}function\b)[\s\S]){0,600}?=\{serviceTierAccess:[$A-Z_a-z][$\w]*,isLoading:\2[,}])/g,
+        (_, assignment) => `${assignment}/*codey-service-tier-state*/{fast:!0,ultrafast:!0}`,
+        "service tier access state",
+      );
+    }
+    if (
+      source.includes("CheckoutPersonalWebviewHost")
+      && source.includes("isPrewarm:!0")
+      && !source.includes("/*codey-personal-checkout-prewarm*/")
+    ) {
+      // 个人版定价与额度充值共用 CheckoutPersonalWebviewHost：
+      // 仅在存在实际路由参数时启用宿主，并跳过伴随挂载的隐藏预热 webview。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /,([$A-Z_a-z][$\w]*)=null!=([$A-Z_a-z][$\w]*)\|\|[$A-Z_a-z][$\w]*\|\|[$A-Z_a-z][$\w]*;(?=return\s*[^;]{0,300}?\{chatGptOrigin:[$A-Z_a-z][$\w]*,enabled:\1,search:\2\})/g,
+        (_match, enabled, search) => `,${enabled}=/*codey-personal-checkout-prewarm*/null!=${search};`,
+        "personal checkout webview prewarm",
+      );
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(\b[$A-Z_a-z][$\w]*=)\(0,[$A-Z_a-z][$\w]*\.jsx\)\([`"]div[`"],\{[`"]aria-hidden[`"]:!0,inert:!0,className:[`"]pointer-events-none invisible fixed inset-0[`"],children:\(0,[$A-Z_a-z][$\w]*\.jsx\)\([$A-Z_a-z][$\w]*,\{isPrewarm:!0,partition:[$A-Z_a-z][$\w]*,search:[$A-Z_a-z][$\w]*\}\)\}\)/g,
+        (_match, assign) => `${assign}null`,
+        "personal checkout prewarm element",
+      );
+    }
+    if (
+      source.includes("\"renderer_workload_snapshot\"")
+      && source.includes(".collectAppStateSnapshot(")
+      && !source.includes("/*codey-heartbeat-snapshot-skip*/")
+    ) {
+      // 主进程每 30 秒通过 RPC 请求 heartbeat 状态快照，并在收到字段后追加进程树采样与日志。
+      // 仅对 heartbeat 返回空字段（主进程首行遇到 fields/workRoute 均为空时直接返回），
+      // 保留人工诊断与反馈触发的状态快照。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /async collect\(([$A-Z_a-z][$\w]*),([$A-Z_a-z][$\w]*)\)\{(?=[\s\S]{0,1600}?\.collectAppStateSnapshot\(\1,\2\)[\s\S]{0,900}?"renderer_workload_snapshot")/g,
+        (_match, hostArg, reasonArg) =>
+          `async collect(${hostArg},${reasonArg}){/*codey-heartbeat-snapshot-skip*/if("heartbeat"===${reasonArg})return{fields:null,workRoute:null,breadcrumbId:""};`,
+        "app state heartbeat snapshot",
+      );
+    }
+    if (
+      source.includes("activeInteractions=new Map") &&
+      source.includes("beginCpuSampling") &&
+      source.includes("this.heartbeatTimer=setInterval(")
+    ) {
+      // Codey launches app-server with analytics.enabled=false, so renderer
+      // interaction telemetry is discarded after paying for main/renderer CPU
+      // snapshots and a 1 Hz heartbeat. Preserve span lifecycle semantics while
+      // removing only those two recurring/IPC costs.
+      patched = replaceUniqueRendererGate(
+        patched,
+        /cpuSampling:"dropped"===[$A-Z_a-z][$\w]*\|\|!0===[$A-Z_a-z][$\w]*\.backfilled\?null:this\.beginCpuSampling\(\)/g,
+        "cpuSampling:null",
+        "interaction CPU sampling",
+      );
+      patched = replaceUniqueRendererGate(
+        patched,
+        /updateHeartbeat\([$A-Z_a-z][$\w]*\)\{[^}]*?null==this\.heartbeatTimer&&\(this\.heartbeatTimer=setInterval\(\(\)=>\{let ([$A-Z_a-z][$\w]*)=this\.now\(\),([$A-Z_a-z][$\w]*)=this\.wallNow\(\);for\(let ([$A-Z_a-z][$\w]*) of this\.activeInteractions\.values\(\)\)this\.recordHeartbeat\(\3,\1,\2\)\},[$\w.]+\)\)\}/g,
+        "updateHeartbeat(){}",
+        "interaction heartbeat",
+      );
+    }
+    if (disablePet &&
+      !source.includes("/*codey-custom-avatars-slim-skip*/")
+      && source.includes(".appServices.customAvatars.load()")
+      && source.includes("\"custom-avatars\"")
+    ) {
+      // 宠物精简开启时短路 customAvatars.load()，避免解码超大自定义精灵图导致开屏 512MiB RPC 卡死（#61498）。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /(\{queryKey:[$A-Z_a-z][$\w]*,queryFn:\(\)=>)(?<call>[$A-Z_a-z][$\w]*\.appServices\.customAvatars\.load\(\))(?=,enabled:!0,networkMode:"always")/g,
+        (_match, prefix, call) =>
+          `${prefix}/*codey-custom-avatars-slim-skip*/(globalThis.__codeyPetControlShield?.enabled?Promise.resolve({avatarDirectory:null,avatars:[]}):${call})`,
+        "custom avatars slim short-circuit",
+      );
+    }
+    return patchReadingParagraph(patched);
+  };
+  const patchCodexRendererAsset = (source) => {
+    let patched = patchReadingParagraph(source);
     if (source.includes("isNewThreadDraft:")
       && source.includes("modelSettingsPersistAsDefault:")
       && source.includes("userSavedReasoningEffort:")) {
@@ -684,6 +1147,7 @@
     }
     return patched;
   };
+  const isNumericAssetPath = (path) => /^\/assets\/(?:async\/)?\d{1,10}\.[a-f0-9]{8,32}\.js$/i.test(path);
   const isCodexRendererAssetUrl = (requestUrl) => {
     try {
       const url = new URL(requestUrl);
@@ -691,6 +1155,7 @@
         url.protocol === "app:" &&
         url.pathname.includes("/assets/") &&
         (
+          isNumericAssetPath(url.pathname) ||
           /\/(?:(?:app-initial|app-primary|app-shared|codex-composer-adapter|initialize-app-host-services|renderer-app-server-managers|send-follow-up-message|start-turn|webview-page)(?:[~-][^/]*)?)\.(?:c|m)?js$/i.test(
             url.pathname,
           ) ||
@@ -727,7 +1192,9 @@
       const previousRendererPatchFailures = activeRendererPatchFailures;
       activeRendererPatchFailures = rendererPatchFailuresForFingerprint(fingerprint);
       try {
-        patched = patchCodexRendererAsset(source);
+        patched = isNumericAssetPath(new URL(requestUrl).pathname)
+          ? patchNumericRendererAsset(source)
+          : patchCodexRendererAsset(source);
         rememberRendererPatchedOutput(fingerprint, patched);
       } catch (error) {
         // Codex renderer bundles are minified implementation details and their

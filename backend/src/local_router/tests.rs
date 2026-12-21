@@ -6,7 +6,8 @@ use crate::config::ProviderProfile;
 fn native_openai_capability_is_limited_to_model_endpoints() {
     let endpoint = RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
-        token: "test-capability".into(),
+        token: "test-router".into(),
+        native_resume_token: "test-capability".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: true,
@@ -53,7 +54,9 @@ async fn native_openai_http_and_websocket_require_the_capability() {
         (
             format!(
                 "{}/models",
-                endpoint.native_openai_base_url().replace(&endpoint.token, "wrong")
+                endpoint
+                    .native_openai_base_url()
+                    .replace(&endpoint.native_resume_token, "wrong")
             ),
             401,
         ),
@@ -77,7 +80,7 @@ async fn native_openai_http_and_websocket_require_the_capability() {
         "{}/responses",
         endpoint
             .native_openai_base_url()
-            .replace(&endpoint.token, "wrong")
+            .replace(&endpoint.native_resume_token, "wrong")
             .replacen("http://", "ws://", 1)
     );
     assert!(connect_async_with_config(wrong, None, false).await.is_err());
@@ -1128,8 +1131,8 @@ async fn upstream_websocket_idle_read_is_reported_as_an_upstream_timeout() {
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
         socket.next().await.unwrap().unwrap();
         received_sender.send(()).unwrap();
-        // 连接保持打开，但不再发送任何事件。
-        let _ = socket.next().await;
+        // 保持连接且不读 Ping，避免心跳被当作业务消息后提前关闭对端。
+        std::future::pending::<()>().await;
     });
 
     let (mut config, provider_id, model) = router_config(format!("http://{upstream_address}/v1"));
@@ -8693,8 +8696,14 @@ fn chat_search_annotations_are_preserved_in_responses_output_text() {
     .unwrap();
 
     assert_eq!(
-        body["output"][0]["content"][0]["annotations"][0]["url_citation"]["url"],
-        "https://openai.com/"
+        body["output"][0]["content"][0]["annotations"][0],
+        json!({
+            "type": "url_citation",
+            "url": "https://openai.com/",
+            "title": "OpenAI",
+            "start_index": 0,
+            "end_index": 6
+        })
     );
 }
 
@@ -9171,7 +9180,14 @@ async fn streaming_finish_preserves_buffered_function_call_and_continuation_hist
             assert_eq!(items[0]["item"]["call_id"], call["call_id"]);
         }
         assert_eq!(
-            downstream.adapted_history.last.as_ref().unwrap().1.last(),
+            downstream
+                .adapted_history
+                .last
+                .as_ref()
+                .unwrap()
+                .1
+                .last()
+                .map(Arc::as_ref),
             Some(call)
         );
 
@@ -9258,11 +9274,11 @@ fn request_log_adapters_preserve_cache_write_usage_and_missing_values() {
     ] {
         let mut usage = json!({"input_tokens":20,"output_tokens":2});
         usage[field] = json!(7);
-        let converted = sse_chat::chat_usage_to_responses_usage(&usage);
+        let converted = sse_chat::chat_usage_to_responses_usage(&usage).unwrap();
         assert_eq!(converted["input_tokens_details"]["cache_write_tokens"], 7);
         usage["input_tokens_details"] = json!({"cache_write_tokens":0});
         assert_eq!(
-            sse_chat::chat_usage_to_responses_usage(&usage)["input_tokens_details"]["cache_write_tokens"],
+            sse_chat::chat_usage_to_responses_usage(&usage).unwrap()["input_tokens_details"]["cache_write_tokens"],
             0
         );
     }

@@ -112,7 +112,7 @@ const OUTPUT_SPEED_SQL: &str = "CASE
 /// 汇总速度与单条速度口径一致，但按合格请求的输出总量除以生成总时长，
 /// 逐条取平均会被短请求带偏。
 const OUTPUT_SPEED_SUM_SQL: &str = "SUM(CASE
-        WHEN total_duration_ms >= 0
+        WHEN status = 'succeeded' AND total_duration_ms >= 0
             AND router_pre_upstream_ms >= 0
             AND upstream_first_byte_ms >= 0
             AND router_pre_upstream_ms <= total_duration_ms
@@ -120,7 +120,7 @@ const OUTPUT_SPEED_SUM_SQL: &str = "SUM(CASE
             AND output_tokens >= 100
             AND total_duration_ms - router_pre_upstream_ms - upstream_first_byte_ms >= 100
         THEN output_tokens END) * 1000.0 / SUM(CASE
-        WHEN total_duration_ms >= 0
+        WHEN status = 'succeeded' AND total_duration_ms >= 0
             AND router_pre_upstream_ms >= 0
             AND upstream_first_byte_ms >= 0
             AND router_pre_upstream_ms <= total_duration_ms

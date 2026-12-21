@@ -633,6 +633,29 @@ impl CodeyUpdatePolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OlemConfig {
+    pub enabled: bool,
+    pub index_search: bool,
+    pub impact: bool,
+    pub guarded_edits: bool,
+    pub auto_verify: bool,
+}
+
+impl Default for OlemConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            index_search: true,
+            impact: true,
+            guarded_edits: true,
+            // 验证会执行项目命令，不能随检索或编辑一并打开。
+            auto_verify: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodeyConfig {
@@ -693,6 +716,13 @@ pub struct CodeyConfig {
     /// result with user-confirmed model declarations.
     #[serde(default)]
     pub upstream_models_by_provider: BTreeMap<String, Vec<String>>,
+    /// 线路最近一次同步的速度声明。只有模型 ID 的响应也会替换此前的声明。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) upstream_speed_tiers_by_provider:
+        BTreeMap<String, BTreeMap<String, crate::model_catalog::ModelSpeedTiers>>,
+    /// 第三方线路按模型覆盖 Ultrafast 显示状态；缺省时跟随同步结果。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) model_ultrafast_by_provider: BTreeMap<String, BTreeMap<String, bool>>,
     /// Previously published selectors mapped to upstream ids. Retained across
     /// route removal and router-mode changes; contains no connection secrets.
     #[serde(default)]
@@ -726,6 +756,8 @@ pub struct CodeyConfig {
     /// runtime. Disabled by default so existing tool behavior is unchanged.
     #[serde(default)]
     pub fast_context_tools: bool,
+    #[serde(default)]
+    pub olem: OlemConfig,
     /// Temporarily enables Codey's opinionated Codex multi-agent V2 setup for
     /// the next runtime. Disabled by default and restored on shutdown.
     #[serde(default)]
@@ -775,6 +807,9 @@ pub struct CodeyConfig {
     /// preserves whether the preflight was authoritative or inconclusive.
     #[serde(skip)]
     pub official_account_status_this_launch: LaunchOfficialAccountStatus,
+    /// 保存的是用户的启动偏好；冲突跳过时只标记本次未注册，避免反复提示重启。
+    #[serde(skip)]
+    pub olem_active_this_launch: bool,
     /// Public HTTPS endpoint for the version manifest published to Cloudflare R2.
     /// This is build-time configuration, not a user setting.
     #[serde(
@@ -866,6 +901,8 @@ impl Default for CodeyConfig {
             manual_third_party_models_by_provider: BTreeMap::new(),
             declared_official_models_by_provider: BTreeMap::new(),
             upstream_models_by_provider: BTreeMap::new(),
+            upstream_speed_tiers_by_provider: BTreeMap::new(),
+            model_ultrafast_by_provider: BTreeMap::new(),
             model_alias_history: BTreeMap::new(),
             default_model: String::new(),
             disable_trace_log_writes: true,
@@ -874,6 +911,7 @@ impl Default for CodeyConfig {
             gpu_launch_mode: GpuLaunchMode::Off,
             codex_launch_proxy: String::new(),
             fast_context_tools: false,
+            olem: OlemConfig::default(),
             subagent_optimization: false,
             scope_guard: false,
             subagent_model: default_subagent_model(),
@@ -885,6 +923,7 @@ impl Default for CodeyConfig {
             show_account_usage_in_header: true,
             official_account_available_this_launch: false,
             official_account_status_this_launch: LaunchOfficialAccountStatus::Unauthenticated,
+            olem_active_this_launch: false,
             update_manifest_url: default_update_manifest_url(),
             release_admin_url: default_release_admin_url(),
         }

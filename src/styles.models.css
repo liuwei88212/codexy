@@ -1617,6 +1617,30 @@
   width: 100%;
 }
 
+.official-account-expiry,
+.official-account-reset-credits {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--mac-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.official-account-reset-credits {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.official-account-reset-credits.is-expiring {
+  color: var(--codey-orange, #c56900);
+}
+
+.official-account-credits-tip {
+  display: grid;
+  gap: 3px;
+}
+
 .official-account-usage-cell {
   display: flex;
   flex-direction: column;

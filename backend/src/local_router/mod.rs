@@ -47,7 +47,7 @@ use crate::route_request_log::{
     FirstByteSource, RequestBodySummary, RequestProtocol, RouteRequestLogClearResult,
     RouteRequestLogController, RouteRequestLogGuard, RouteRequestLogProbe, RouteRequestLogQuery,
     RouteRequestLogReconfigure, RouteRequestLogStart, UpstreamTransport,
-    observe_upstream_response_model,
+    observe_upstream_response_model, usage_fields, valid_usage,
 };
 use crate::system_proxy_client::SystemProxyClient;
 
@@ -151,6 +151,11 @@ const UPSTREAM_WEBSOCKET_BACKOFF_STEPS: [Duration; 4] = [
     Duration::from_secs(30),
     Duration::from_secs(60),
 ];
+const UPSTREAM_WEBSOCKET_HANDSHAKE_TIMEOUT_BACKOFF_STEPS: [Duration; 3] = [
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+    Duration::from_secs(180),
+];
 const UPSTREAM_WEBSOCKET_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 const UPSTREAM_WEBSOCKET_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_WEBSOCKET_MAX_REUSE_AGE: Duration = Duration::from_secs(55 * 60);
@@ -210,6 +215,7 @@ mod sse_anthropic;
 mod sse_chat;
 mod sse_responses;
 mod steering;
+mod tool_manifest;
 mod upstream;
 mod upstream_response;
 mod websocket;
@@ -248,6 +254,7 @@ pub(crate) use sse_anthropic::*;
 pub(crate) use sse_chat::*;
 pub(crate) use sse_responses::*;
 pub(crate) use steering::*;
+use tool_manifest::*;
 pub(crate) use upstream::*;
 pub(crate) use upstream_response::*;
 pub(crate) use websocket::*;

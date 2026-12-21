@@ -22,6 +22,7 @@ import {
 } from "./components/ui";
 import { invoke } from "./api";
 import { errorText } from "./appUtils";
+import { StorageOverview } from "./StorageOverview";
 import type { Config } from "./App.types";
 
 export type SystemSettingsDialogProps = {
@@ -302,6 +303,8 @@ function SystemSettingsDialogComponent({
               {pathError && <p role="status" className="break-words text-xs text-danger">{pathError}</p>}
             </div>
           </div>
+
+          {open && <StorageOverview />}
 
           {/* Codex 配置维护 */}
           <div className="flex flex-col gap-2 rounded-xl border border-[var(--codey-border-subtle)] bg-[var(--codey-surface-muted)] p-3">

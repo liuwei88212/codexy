@@ -359,10 +359,10 @@ async fn complete_native_plugin_lifecycle() {
         host::get_config_file(PLUGIN_ID).unwrap().content,
         edited_config
     );
-    assert!(configured.plugins[0].restart_required);
+    assert!(!configured.plugins[0].restart_required);
     assert_eq!(
         host::invoke(PLUGIN_ID, "ping", json!(null)).unwrap()["value"],
-        "hello-codey"
+        "new-value"
     );
     host::set_enabled(PLUGIN_ID, false).unwrap();
     host::set_enabled(PLUGIN_ID, true).unwrap();

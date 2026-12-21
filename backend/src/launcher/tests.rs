@@ -1245,6 +1245,7 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
             performance_detail: String::new(),
             startup_injection_mode: String::new(),
         },
+        live_catalog: None,
         applied_model_config: RwLock::new(AppliedModelConfig::new(config.clone())),
         applied_subagent_config: RwLock::new(std::sync::Arc::new(
             RuntimeSubagentConfig::from_config(&config),

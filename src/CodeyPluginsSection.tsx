@@ -611,7 +611,7 @@ export function CodeyPluginsSection({ container }: { container?: HTMLElement | n
 
                   {plugin.restartRequired && (
                     <div className="mt-3 rounded-lg border border-amber-200/70 bg-amber-50/70 p-2.5 text-[11.5px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
-                      需要重启 Codey 或停用后重新启用，以应用版本更新或配置变更。
+                      当前运行版本或配置与已保存内容不同，重新启用插件后生效。
                     </div>
                   )}
 

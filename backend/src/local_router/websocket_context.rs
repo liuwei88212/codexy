@@ -131,16 +131,15 @@ pub(crate) fn websocket_request_authorized(
     token: &str,
     bearer_token: &str,
 ) -> bool {
-    native_openai_path(request.uri().path(), token) == Some("/v1/responses")
-        || request.headers().iter().any(|(name, value)| {
-            let Ok(value) = value.to_str() else {
-                return false;
-            };
-            (name.as_str().eq_ignore_ascii_case(ROUTER_AUTH_HEADER)
-                && constant_time_eq(value.trim().as_bytes(), token.as_bytes()))
-                || (name.as_str().eq_ignore_ascii_case("authorization")
-                    && constant_time_eq(value.trim().as_bytes(), bearer_token.as_bytes()))
-        })
+    request.headers().iter().any(|(name, value)| {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        (name.as_str().eq_ignore_ascii_case(ROUTER_AUTH_HEADER)
+            && constant_time_eq(value.trim().as_bytes(), token.as_bytes()))
+            || (name.as_str().eq_ignore_ascii_case("authorization")
+                && constant_time_eq(value.trim().as_bytes(), bearer_token.as_bytes()))
+    })
 }
 
 pub(crate) fn websocket_forward_headers(request: &WebSocketRequest) -> Vec<(String, String)> {
@@ -457,9 +456,34 @@ impl UpstreamWebSocketBackoffs {
         key: UpstreamWebSocketBackoffKey,
         now: Instant,
     ) -> (u32, Duration) {
+        self.record_failure_with_steps(key, now, &UPSTREAM_WEBSOCKET_BACKOFF_STEPS)
+    }
+
+    pub(crate) fn record_handshake_timeout(
+        &mut self,
+        key: UpstreamWebSocketBackoffKey,
+        now: Instant,
+    ) -> (u32, Duration) {
+        self.record_failure_with_steps(
+            key,
+            now,
+            &UPSTREAM_WEBSOCKET_HANDSHAKE_TIMEOUT_BACKOFF_STEPS,
+        )
+    }
+
+    fn record_failure_with_steps(
+        &mut self,
+        key: UpstreamWebSocketBackoffKey,
+        now: Instant,
+        steps: &[Duration],
+    ) -> (u32, Duration) {
+        let step_duration = |count: u32| {
+            let index = count.saturating_sub(1) as usize;
+            steps[index.min(steps.len() - 1)]
+        };
         self.supported.remove(&key);
         if !self.route_is_current(&key.route_id, &key.config_identity) {
-            return (1, upstream_websocket_backoff_duration(1));
+            return (1, step_duration(1));
         }
         // Concurrent failures belong to the same outage; only a failed retry
         // after the deadline advances backoff. Preserve unsupported endpoints too.
@@ -468,7 +492,7 @@ impl UpstreamWebSocketBackoffs {
         {
             return (backoff.failure_count, backoff.until.duration_since(now));
         }
-        let reset_after = *UPSTREAM_WEBSOCKET_BACKOFF_STEPS
+        let reset_after = *steps
             .last()
             .expect("WebSocket backoff steps must not be empty");
         let failure_count = self
@@ -477,7 +501,7 @@ impl UpstreamWebSocketBackoffs {
             .filter(|backoff| !backoff.unsupported && now <= backoff.until + reset_after)
             .map(|backoff| backoff.failure_count.saturating_add(1))
             .unwrap_or(1);
-        let duration = upstream_websocket_backoff_duration(failure_count);
+        let duration = step_duration(failure_count);
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = self.next_generation;
         self.entries.insert(
@@ -547,6 +571,7 @@ impl UpstreamWebSocketBackoffs {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn upstream_websocket_backoff_duration(failure_count: u32) -> Duration {
     let index = failure_count.saturating_sub(1) as usize;
     UPSTREAM_WEBSOCKET_BACKOFF_STEPS[index.min(UPSTREAM_WEBSOCKET_BACKOFF_STEPS.len() - 1)]

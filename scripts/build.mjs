@@ -2,6 +2,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, w
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { prepareOlem, supportsBundledOlem } from "./olem.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -23,6 +24,10 @@ if (process.env.CODEY_SKIP_OVERLAY_BUILD === "1") {
   if (overlay.status !== 0) process.exit(overlay.status ?? 1);
 }
 
+const output = join(root, "target", "release");
+const olemVersion = supportsBundledOlem()
+  ? await prepareOlem({ root, output, profile: "release" })
+  : undefined;
 const cargo = spawnSync(
   "cargo",
   [
@@ -38,7 +43,7 @@ const cargo = spawnSync(
     cwd: root,
     stdio: "inherit",
     // 上面已经生成 dist-overlay，告知 backend/build.rs 不必再跑一次 Vite。
-    env: { ...process.env, CODEY_SKIP_OVERLAY_BUILD: "1" },
+    env: { ...process.env, CODEY_SKIP_OVERLAY_BUILD: "1", CODEY_OLEM_VERSION: olemVersion },
   },
 );
 
@@ -59,6 +64,16 @@ mkdirSync(macos, { recursive: true });
 mkdirSync(resources, { recursive: true });
 copyFileSync(binary, bundledBinary);
 copyFileSync(fastctxBinary, bundledFastctxBinary);
+if (olemVersion) {
+  const bundledOlem = join(macos, "olem");
+  copyFileSync(join(output, "olem"), bundledOlem);
+  chmodSync(bundledOlem, 0o755);
+  const notices = join(resources, "licenses", "Olem");
+  mkdirSync(notices, { recursive: true });
+  for (const file of ["LICENSE", "THIRD_PARTY_NOTICES.md"]) {
+    copyFileSync(join(output, "licenses", "Olem", file), join(notices, file));
+  }
+}
 copyFileSync(join(root, "backend", "icons", "Codey.icns"), join(resources, "Codey.icns"));
 for (const [source, destination] of [
   ["README.md", "README.md"],

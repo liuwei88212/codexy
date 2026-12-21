@@ -62,8 +62,15 @@ impl RouterServer {
                     return Ok(());
                 }
             };
-        if pending.request.path.starts_with("/codey-native/") {
-            let Some(path) = native_openai_path(&pending.request.path, &self.token) else {
+        let native_request = pending.request.path.starts_with("/codey-native/");
+        if native_request {
+            let Some(path) =
+                native_openai_path(&pending.request.path, &self.endpoint.native_resume_token)
+                    .filter(|path| match *path {
+                        "/v1/models" => pending.request.method == "GET",
+                        _ => pending.request.method == "POST",
+                    })
+            else {
                 // 能力路径含有秘密，认证失败也不能把原始路径交给请求日志。
                 write_error_response(
                     &mut stream,
@@ -76,10 +83,6 @@ impl RouterServer {
                 return Ok(());
             };
             pending.request.path = path.to_owned();
-            pending
-                .request
-                .headers
-                .push((ROUTER_AUTH_HEADER.to_owned(), self.token.clone()));
         }
         if pending.request.path == "/healthz" {
             write_json_response(&mut stream, 200, &json!({"status":"ok"})).await?;
@@ -156,7 +159,7 @@ impl RouterServer {
             write_static_response(&mut stream, "image/png", REQUEST_LOG_ICON).await?;
             return Ok(());
         }
-        if !self.authorized(&pending.request) {
+        if !native_request && !self.authorized(&pending.request) {
             self.record_rejected_request(
                 &pending.request,
                 "http_rejected",
@@ -261,14 +264,31 @@ impl RouterServer {
                     }
                     Some(route) => {
                         // 每个账号读取自己的凭据文档，额度查询也走该线路的出口代理。
+                        if let Some(route_auth) = route
+                            .official_auth
+                            .as_ref()
+                            .filter(|auth| !auth.accepts_incoming_authorization)
+                        {
+                            let client = self.default_client(&route).await;
+                            let _ = maybe_refresh_non_default_official_account(
+                                route_auth,
+                                route.upstream_proxy.as_deref(),
+                                &self.official_auth_cache,
+                                &client,
+                                &self.proxied_clients,
+                            )
+                            .await;
+                        }
                         let auth_path = route
                             .official_auth
                             .as_ref()
                             .map(|auth| auth.path.clone())
                             .unwrap_or_else(|| self.official_auth_path.clone());
-                        let mut cache = self.account_usage_cache.lock().await;
+                        let account_cache =
+                            self.account_usage_cache.cache_for_auth_path(&auth_path);
+                        let mut cache = account_cache.lock().await;
                         crate::account_usage::query_snapshot_at(
-                            cache.for_auth_path(&auth_path),
+                            &mut cache,
                             &auth_path,
                             args.force_refresh.unwrap_or(false),
                             route.upstream_proxy.as_deref(),
@@ -786,6 +806,7 @@ impl RouterServer {
         } else {
             codey_plugin_sdk::transport::Operation::ImageGeneration
         };
+        let progress = Arc::new(crate::route_request_log::UploadProgress::default());
         if let Some(probe) = &probe {
             probe.begin_upstream_attempt(
                 if stream_requested {
@@ -795,6 +816,14 @@ impl RouterServer {
                 },
                 crate::route_request_log::AttemptTrigger::Initial,
             );
+            if route.plugin_transport.is_none() {
+                probe.track_upload(
+                    request_body.len(),
+                    request_body.len(),
+                    false,
+                    Arc::clone(&progress),
+                );
+            }
         }
         let response = match send_route_response_headers(
             route.plugin_transport.as_ref(),
@@ -804,6 +833,7 @@ impl RouterServer {
             &headers,
             request_body,
             response_header_timeout,
+            progress,
             || {},
         )
         .await
@@ -1019,13 +1049,17 @@ impl RouterServer {
             } else {
                 let official_auth = match &route.official_auth {
                     Some(auth) => {
+                        let default_client = self.default_client(route).await;
                         resolve_managed_official_upstream_auth(
                             request,
                             &self.bearer_token,
                             auth,
+                            route.upstream_proxy.as_deref(),
                             &self.official_auth_cache,
+                            &default_client,
+                            &self.proxied_clients,
                         )
-                        .await
+                        .await?
                     }
                     None => {
                         resolve_official_upstream_auth(
@@ -1082,6 +1116,7 @@ impl RouterServer {
         let captured_context = Arc::clone(&handshake_context);
         let token = self.token.clone();
         let bearer_token = self.bearer_token.clone();
+        let native_token = self.endpoint.native_resume_token.clone();
         let request_id = current_router_request_id();
         let websocket_config = downstream_websocket_config();
         let socket = tokio::time::timeout(
@@ -1089,15 +1124,15 @@ impl RouterServer {
             accept_hdr_async_with_config(
                 WebSocketIngress::new(stream, Arc::clone(&self.request_body_budget)),
                 move |request: &WebSocketRequest, mut response: WebSocketResponse| {
-                    if !RESPONSES_WEBSOCKET_PATHS.contains(&request.uri().path())
-                        && native_openai_path(request.uri().path(), &token) != Some("/v1/responses")
-                    {
+                    let path = request.uri().path();
+                    let native = native_openai_path(path, &native_token) == Some("/v1/responses");
+                    if !native && !RESPONSES_WEBSOCKET_PATHS.contains(&path) {
                         return Err(websocket_handshake_error(
                             WebSocketStatusCode::NOT_FOUND,
                             "Codey 本地路由不支持该 WebSocket 路径",
                         ));
                     }
-                    if !websocket_request_authorized(request, &token, &bearer_token) {
+                    if !native && !websocket_request_authorized(request, &token, &bearer_token) {
                         return Err(websocket_handshake_error(
                             WebSocketStatusCode::UNAUTHORIZED,
                             "Codey 本地路由 WebSocket 认证失败",
@@ -2004,6 +2039,7 @@ impl RouterServer {
                 .await;
         }
         downstream.select_route(&resolved.route);
+        let had_history_reference = responses_previous_response_id(&body).is_some();
         if bridge != ProtocolBridge::NativeResponses
             && let Err(error) = downstream.prepare_adapted_response_context(&mut body)
         {
@@ -2064,6 +2100,12 @@ impl RouterServer {
                 encoded_body = None;
             }
         }
+        if had_history_reference
+            && responses_previous_response_id(&body).is_none()
+            && let Some(probe) = downstream.request_log_probe()
+        {
+            probe.mark_history_expanded();
+        }
         match restore_codey_compaction_summaries(&mut body) {
             Ok(true) => {
                 body_mutated = true;
@@ -2100,6 +2142,13 @@ impl RouterServer {
         let discard_opaque_reasoning = route_changed || restoring_adapted_history;
         if bridge == ProtocolBridge::NativeResponses {
             if normalize_native_responses_context(&mut body, discard_opaque_reasoning) {
+                body_mutated = true;
+                encoded_body = None;
+            }
+            if !compacting
+                && !resolved.route.official_account
+                && rehydrate_native_tool_manifest(&mut body)
+            {
                 body_mutated = true;
                 encoded_body = None;
             }
@@ -2372,6 +2421,9 @@ impl RouterServer {
                 &mut upstream_body,
             ) {
                 Ok(true) => {
+                    if let Some(probe) = downstream.request_log_probe() {
+                        probe.mark_history_expanded();
+                    }
                     body_mutated = true;
                     encoded_body = None;
                 }
@@ -2454,6 +2506,13 @@ impl RouterServer {
                     .await;
             }
             if normalize_native_responses_context(&mut upstream_body, discard_opaque_reasoning) {
+                body_mutated = true;
+                encoded_body = None;
+            }
+            if !compacting
+                && !resolved.route.official_account
+                && rehydrate_native_tool_manifest(&mut upstream_body)
+            {
                 body_mutated = true;
                 encoded_body = None;
             }

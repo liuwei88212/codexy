@@ -170,8 +170,8 @@ fn sqlite_cursor_and_range_statistics_preserve_boundaries_and_unknown_usage() {
     assert_eq!(stats.summary.incomplete_count, 1);
     assert_eq!(stats.summary.avg_duration, Some(386.6666666666667));
     assert_eq!(stats.summary.avg_ttft, Some(53.333333333333336));
-    // a 的计时逆序，b 缺少上游首字节时间，均被排除；只剩 c 参与汇总。
-    assert_eq!(stats.summary.avg_output_tokens_per_second, Some(800.0));
+    // a 计时逆序，b 缺少首字节时间，c 未完成。没有合格成功请求时速度未知。
+    assert_eq!(stats.summary.avg_output_tokens_per_second, None);
     assert_eq!(stats.summary.input_tokens_sum, Some(15));
     assert_eq!(stats.summary.output_tokens_sum, Some(610));
     assert_eq!(stats.summary.total_tokens_sum, Some(30));

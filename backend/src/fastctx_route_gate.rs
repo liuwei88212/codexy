@@ -407,7 +407,7 @@ fn shell_assignment(word: &str) -> bool {
         })
 }
 
-fn shell_words(segment: &str) -> Option<Vec<String>> {
+pub(crate) fn shell_words(segment: &str) -> Option<Vec<String>> {
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum Quote {
         None,

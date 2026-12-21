@@ -9,9 +9,12 @@ use base64::{
     Engine as _,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
-use reqwest::{Client, StatusCode, header::ACCEPT};
+use reqwest::{Client, RequestBuilder, StatusCode, header::ACCEPT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+mod subscription;
+pub(crate) use subscription::query_subscription_expiry;
 
 static LAST_GOOD_USAGE_ENDPOINT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -24,6 +27,10 @@ const USAGE_ENDPOINTS: [&str; 2] = [
 const ACCOUNT_USAGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const ACCOUNT_USAGE_FAILURE_BACKOFF_INITIAL: Duration = Duration::from_secs(60);
 const ACCOUNT_USAGE_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+// 重置次数的过期明细是独立接口。单次的过期时间发放后不变，按账号缓存较久，
+// 避免页头每 60 秒的额度轮询都多打一次明细请求；明细失败后较长时间不再重试。
+const RESET_CREDIT_DETAILS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const RESET_CREDIT_DETAILS_RETRY: Duration = Duration::from_secs(30 * 60);
 const ACCOUNT_USAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ACCOUNT_USAGE_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_JWT_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -42,6 +49,12 @@ pub(crate) struct OfficialAuth {
     pub(crate) account_id: Option<String>,
     /// 读盘时解析一次，供路由比较新旧令牌时避免重复解码 JWT。
     pub(crate) issued_at: Option<u64>,
+    /// 读盘时从 access token JWT 解析出的过期时间（秒级 Unix 时间戳）。
+    pub(crate) expires_at: Option<u64>,
+    /// 是否带有可用于后台轮换的 refresh_token。
+    pub(crate) has_refresh_token: bool,
+    /// 官方账号记录标记的失效原因（读取嵌套账号记录时提取）。
+    pub(crate) invalid_reason: Option<String>,
 }
 
 impl PartialEq for OfficialAuth {
@@ -218,6 +231,101 @@ pub struct AccountResetCredits {
     pub available_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_expires_at: Option<u64>,
+    /// 各次重置未过期的过期时间（升序）；明细不可用或没有过期时间时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expires_at: Vec<u64>,
+}
+
+/// 上次取得的重置次数明细。剩余次数减去其后已自然过期的条数仍等于当前次数时
+/// 直接复用；次数对不上（核销或新发放）、超过 TTL 或凭据变化才重新请求。
+#[derive(Debug, Clone)]
+struct ResetCreditDetails {
+    available_count: u64,
+    expires_at: Vec<u64>,
+    checked_at: Instant,
+    failed: bool,
+}
+
+impl ResetCreditDetails {
+    fn matches_count(&self, available_count: u64, now_unix: u64) -> bool {
+        let expired = self
+            .expires_at
+            .iter()
+            .filter(|expires| **expires <= now_unix)
+            .count() as u64;
+        self.available_count.saturating_sub(expired) == available_count
+    }
+
+    fn reusable_for(&self, available_count: u64, now_unix: u64, now: Instant) -> bool {
+        let age = now.saturating_duration_since(self.checked_at);
+        if self.failed {
+            return age < RESET_CREDIT_DETAILS_RETRY;
+        }
+        age < RESET_CREDIT_DETAILS_TTL && self.matches_count(available_count, now_unix)
+    }
+
+    fn apply(&self, credits: &mut AccountResetCredits, now_unix: u64) {
+        credits.expires_at = self
+            .expires_at
+            .iter()
+            .copied()
+            .filter(|expires| *expires > now_unix)
+            .collect();
+        credits.next_expires_at = credits.expires_at.first().copied();
+    }
+}
+
+/// 用量响应缺少过期明细且仍有剩余次数时，才按缓存规则补查明细接口。
+async fn resolve_reset_credit_details<F, Fut>(
+    credits: &mut AccountResetCredits,
+    cache: &mut Option<ResetCreditDetails>,
+    now: Instant,
+    now_unix: u64,
+    fetch: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u64>>>,
+{
+    if credits.available_count == 0 {
+        *cache = None;
+        return;
+    }
+    if !credits.expires_at.is_empty() {
+        *cache = Some(ResetCreditDetails {
+            available_count: credits.available_count,
+            expires_at: credits.expires_at.clone(),
+            checked_at: now,
+            failed: false,
+        });
+        return;
+    }
+    if let Some(details) = cache.as_ref()
+        && details.reusable_for(credits.available_count, now_unix, now)
+    {
+        details.apply(credits, now_unix);
+        return;
+    }
+    let details = match fetch().await {
+        Some(expires_at) => ResetCreditDetails {
+            available_count: credits.available_count,
+            expires_at,
+            checked_at: now,
+            failed: false,
+        },
+        // 失败时沿用仍与次数吻合的旧明细，重试间隔内不再请求。
+        None => ResetCreditDetails {
+            available_count: credits.available_count,
+            expires_at: cache
+                .as_ref()
+                .filter(|details| details.matches_count(credits.available_count, now_unix))
+                .map(|details| details.expires_at.clone())
+                .unwrap_or_default(),
+            checked_at: now,
+            failed: true,
+        },
+    };
+    details.apply(credits, now_unix);
+    *cache = Some(details);
 }
 
 #[derive(Debug, Default)]
@@ -229,34 +337,55 @@ pub struct AccountUsageCache {
     auth_fingerprint_initialized: bool,
     auth_fingerprint: Option<OfficialAuthFingerprint>,
     auth_generation: u64,
+    reset_credit_details: Option<ResetCreditDetails>,
+}
+
+#[derive(Debug, Default)]
+struct AccountUsageCacheEntry {
+    cache: Arc<tokio::sync::Mutex<AccountUsageCache>>,
     last_used: u64,
 }
 
-/// Usage snapshots for several official accounts at once. Each credential file
-/// keeps its own snapshot, TTL, failure backoff and auth fingerprint, so one
-/// account being unavailable never hides another account's usage.
 #[derive(Debug, Default)]
-pub struct AccountUsageCaches {
-    caches: HashMap<String, AccountUsageCache>,
+struct AccountUsageCachesInner {
+    caches: HashMap<String, AccountUsageCacheEntry>,
     usage_clock: u64,
 }
 
+/// Usage snapshots for several official accounts at once. Each credential file
+/// keeps its own snapshot, TTL, failure backoff, auth fingerprint and async
+/// mutex, so querying or backing off one account never blocks another account.
+#[derive(Debug, Default)]
+pub struct AccountUsageCaches {
+    inner: std::sync::Mutex<AccountUsageCachesInner>,
+}
+
 impl AccountUsageCaches {
-    pub(crate) fn for_auth_path(&mut self, auth_path: &Path) -> &mut AccountUsageCache {
+    pub(crate) fn cache_for_auth_path(
+        &self,
+        auth_path: &Path,
+    ) -> Arc<tokio::sync::Mutex<AccountUsageCache>> {
         let key = auth_path.to_string_lossy().into_owned();
-        if !self.caches.contains_key(&key) && self.caches.len() >= MAX_ACCOUNT_USAGE_CACHES {
-            evict_least_recently_used(&mut self.caches, |cache| cache.last_used);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !inner.caches.contains_key(&key) && inner.caches.len() >= MAX_ACCOUNT_USAGE_CACHES {
+            evict_least_recently_used(&mut inner.caches, |entry| entry.last_used);
         }
-        self.usage_clock = self.usage_clock.saturating_add(1);
-        let last_used = self.usage_clock;
-        let cache = self.caches.entry(key).or_default();
-        cache.last_used = last_used;
-        cache
+        inner.usage_clock = inner.usage_clock.saturating_add(1);
+        let last_used = inner.usage_clock;
+        let entry = inner.caches.entry(key).or_default();
+        entry.last_used = last_used;
+        Arc::clone(&entry.cache)
     }
 
-    pub(crate) fn for_codex_home(&mut self, codex_home: &Path) -> &mut AccountUsageCache {
+    pub(crate) fn cache_for_codex_home(
+        &self,
+        codex_home: &Path,
+    ) -> Arc<tokio::sync::Mutex<AccountUsageCache>> {
         let auth_path = codex_home.join(CODEX_AUTH_FILE_NAME);
-        self.for_auth_path(&auth_path)
+        self.cache_for_auth_path(&auth_path)
     }
 }
 
@@ -297,6 +426,14 @@ impl AccountUsageCache {
             .as_ref()
             .is_none_or(|current| current.fetched_at <= snapshot.fetched_at)
         {
+            // Codex 自身的额度快照不含重置次数，沿用同一凭据上次查到的结果。
+            let mut snapshot = snapshot;
+            if snapshot.reset_credits.is_none() {
+                snapshot.reset_credits = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|current| current.reset_credits.clone());
+            }
             self.record_success(snapshot, Instant::now());
         }
         Ok(())
@@ -345,7 +482,10 @@ impl AccountUsageCache {
         // 官方线路配置了上游代理时，额度查询走同一出口，避免同一账号同时从
         // 两个地区访问。
         let result = match account_usage_http_client(upstream_proxy) {
-            Ok(client) => fetch_official_account_usage(&client, auth_path).await,
+            Ok(client) => {
+                fetch_official_account_usage(&client, auth_path, &mut self.reset_credit_details)
+                    .await
+            }
             Err(error) => Err(error),
         };
 
@@ -424,6 +564,7 @@ impl AccountUsageCache {
         self.auth_fingerprint = fingerprint;
         self.auth_generation += 1;
         self.snapshot = None;
+        self.reset_credit_details = None;
         self.expires_at = None;
         self.consecutive_failures = 0;
         self.retry = None;
@@ -492,7 +633,7 @@ pub(crate) async fn query_snapshot_at(
 
 fn account_usage_http_client(upstream_proxy: Option<&str>) -> Result<Client> {
     let mut builder = Client::builder()
-        .user_agent(format!("Codey/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("Codey/{}", env!("CODEY_APP_VERSION")))
         .connect_timeout(ACCOUNT_USAGE_CONNECT_TIMEOUT);
     if let Some(proxy) = upstream_proxy
         .map(str::trim)
@@ -512,9 +653,18 @@ fn account_usage_failure_backoff(consecutive_failures: u32) -> Duration {
     Duration::from_secs(seconds)
 }
 
-pub async fn fetch_official_account_usage(
+fn official_account_request(request: RequestBuilder, token: &str) -> RequestBuilder {
+    request
+        .timeout(Duration::from_secs(8))
+        .header(ACCEPT, "application/json")
+        .header("user-agent", "codex_cli_rs")
+        .bearer_auth(token)
+}
+
+async fn fetch_official_account_usage(
     client: &Client,
     auth_path: &Path,
+    reset_credit_details: &mut Option<ResetCreditDetails>,
 ) -> Result<AccountUsageSnapshot> {
     let auth_path = auth_path.to_path_buf();
     let auth = tokio::task::spawn_blocking(move || read_official_auth(&auth_path))
@@ -528,12 +678,7 @@ pub async fn fetch_official_account_usage(
     for offset in 0..USAGE_ENDPOINTS.len() {
         let index = (start + offset) % USAGE_ENDPOINTS.len();
         let endpoint = USAGE_ENDPOINTS[index];
-        let mut request = client
-            .get(endpoint)
-            .timeout(Duration::from_secs(8))
-            .header(ACCEPT, "application/json")
-            .header("user-agent", "codex_cli_rs")
-            .bearer_auth(&auth.access_token);
+        let mut request = official_account_request(client.get(endpoint), &auth.access_token);
         if let Some(account_id) = auth.account_id.as_deref() {
             request = request.header("chatgpt-account-id", account_id);
         }
@@ -564,11 +709,18 @@ pub async fn fetch_official_account_usage(
             serde_json::from_slice::<Value>(&response).with_context(|| "官方额度响应格式无效")?;
         LAST_GOOD_USAGE_ENDPOINT.store(index, std::sync::atomic::Ordering::Relaxed);
         let mut snapshot = parse_account_usage(&payload, unix_timestamp())?;
-        if let Some(credits) = snapshot.reset_credits.as_mut()
-            && credits.available_count > 0
-            && credits.next_expires_at.is_none()
-        {
-            credits.next_expires_at = fetch_reset_credits_expiry(client, &auth, index).await;
+        match snapshot.reset_credits.as_mut() {
+            Some(credits) => {
+                resolve_reset_credit_details(
+                    credits,
+                    reset_credit_details,
+                    Instant::now(),
+                    unix_timestamp(),
+                    || fetch_reset_credit_expiries(client, &auth, index),
+                )
+                .await;
+            }
+            None => *reset_credit_details = None,
         }
         return Ok(snapshot);
     }
@@ -581,19 +733,14 @@ pub async fn fetch_official_account_usage(
 
 /// 重置次数的过期明细只在剩余次数大于零时才补查；请求失败、超时或响应
 /// 格式不符都不影响额度快照本身。
-async fn fetch_reset_credits_expiry(
+async fn fetch_reset_credit_expiries(
     client: &Client,
     auth: &OfficialAuth,
     usage_endpoint_index: usize,
-) -> Option<u64> {
+) -> Option<Vec<u64>> {
     let base = USAGE_ENDPOINTS[usage_endpoint_index].rsplit_once('/')?.0;
     let endpoint = format!("{base}/rate-limit-reset-credits");
-    let mut request = client
-        .get(&endpoint)
-        .timeout(Duration::from_secs(8))
-        .header(ACCEPT, "application/json")
-        .header("user-agent", "codex_cli_rs")
-        .bearer_auth(&auth.access_token);
+    let mut request = official_account_request(client.get(&endpoint), &auth.access_token);
     if let Some(account_id) = auth.account_id.as_deref() {
         request = request.header("chatgpt-account-id", account_id);
     }
@@ -610,11 +757,11 @@ async fn fetch_reset_credits_expiry(
     .ok()?;
     let payload: Value = serde_json::from_slice(&body).ok()?;
     let now = unix_timestamp();
-    reset_credits_next_expiry(&payload, now).or_else(|| {
+    reset_credit_expiries(&payload, now).or_else(|| {
         ["rate_limit_reset_credits", "rateLimitResetCredits"]
             .iter()
             .find_map(|key| payload.get(*key))
-            .and_then(|summary| reset_credits_next_expiry(summary, now))
+            .and_then(|summary| reset_credit_expiries(summary, now))
     })
 }
 
@@ -653,8 +800,35 @@ pub(crate) fn read_official_auth(path: &Path) -> Result<OfficialAuth> {
             })
         });
 
+    let invalid_reason = if value.get("auth").is_some() {
+        value
+            .get("invalidReason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+    let has_refresh_token = tokens
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty());
+    let access_claims = crate::official_accounts::jwt_claims(&access_token);
+    let issued_at = access_claims
+        .as_ref()
+        .and_then(|claims| claims.get("iat"))
+        .and_then(Value::as_u64);
+    let expires_at = access_claims
+        .as_ref()
+        .and_then(|claims| claims.get("exp"))
+        .and_then(Value::as_u64);
+
     Ok(OfficialAuth {
-        issued_at: crate::official_accounts::access_token_issued_at(&access_token),
+        issued_at,
+        expires_at,
+        has_refresh_token,
+        invalid_reason,
         access_token,
         account_id,
     })
@@ -764,15 +938,18 @@ fn parse_reset_credits(value: &Value, fetched_at: u64) -> Option<AccountResetCre
         .iter()
         .find_map(|key| value.get(*key))?;
     let available_count = u64_field(summary, &["available_count", "availableCount"])?;
+    let expires_at = reset_credit_expiries(summary, fetched_at).unwrap_or_default();
     Some(AccountResetCredits {
         available_count,
-        next_expires_at: reset_credits_next_expiry(summary, fetched_at),
+        next_expires_at: expires_at.first().copied(),
+        expires_at,
     })
 }
 
-/// 明细行里取最近一次未过期的过期时间；已核销或状态不明的行不再参与计算。
-fn reset_credits_next_expiry(summary: &Value, now: u64) -> Option<u64> {
-    summary
+/// 明细行里所有未过期的过期时间，升序；已核销或状态不明的行不再参与计算。
+/// 没有明细数组时返回 None，表示需要另查明细接口。
+fn reset_credit_expiries(summary: &Value, now: u64) -> Option<Vec<u64>> {
+    let mut expires_at: Vec<u64> = summary
         .get("credits")
         .and_then(Value::as_array)?
         .iter()
@@ -789,7 +966,9 @@ fn reset_credits_next_expiry(summary: &Value, now: u64) -> Option<u64> {
                 .and_then(reset_credit_timestamp)
         })
         .filter(|expires_at| *expires_at > now)
-        .min()
+        .collect();
+    expires_at.sort_unstable();
+    Some(expires_at)
 }
 
 /// 官方明细接口的过期时间是 RFC3339 字符串，AppServer 明细行是 Unix 秒。
@@ -964,7 +1143,7 @@ mod tests {
     #[tokio::test]
     async fn displayed_usage_is_shared_with_log_window_and_survives_refresh_failure() {
         let home = crate::codex_config::codex_home();
-        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(AccountUsageCaches::default()));
+        let shared = Arc::new(AccountUsageCaches::default());
         let mut snapshot = sample_snapshot();
         snapshot.fetched_at = unix_timestamp();
         snapshot.primary = Some(AccountUsageWindow {
@@ -974,9 +1153,9 @@ mod tests {
         });
         snapshot.secondary = None;
         shared
+            .cache_for_codex_home(home)
             .lock()
             .await
-            .for_codex_home(home)
             .store_displayed_snapshot(&home.join(CODEX_AUTH_FILE_NAME), 1, snapshot.clone())
             .unwrap();
         let mut profile = crate::config::ProviderProfile::new("Official");
@@ -995,9 +1174,9 @@ mod tests {
         for force in [false, true] {
             // Force-refresh must fail locally; this test never contacts the official service.
             shared
+                .cache_for_codex_home(home)
                 .lock()
                 .await
-                .for_codex_home(home)
                 .record_failure("offline".into(), Instant::now());
             let value: Value = client
                 .post(format!(
@@ -1116,6 +1295,9 @@ mod tests {
                 access_token: "token-value".into(),
                 account_id: Some("account-value".into()),
                 issued_at: None,
+                expires_at: None,
+                has_refresh_token: true,
+                invalid_reason: None,
             }
         );
     }
@@ -1150,6 +1332,9 @@ mod tests {
                 access_token: "token-value".into(),
                 account_id: Some("account-value".into()),
                 issued_at: None,
+                expires_at: None,
+                has_refresh_token: false,
+                invalid_reason: None,
             },
             "非默认账号的凭据保存在账号记录的 auth 字段里"
         );
@@ -1489,59 +1674,75 @@ mod tests {
 
     #[test]
     fn every_credential_file_keeps_its_own_usage_cache() {
-        let mut caches = AccountUsageCaches::default();
+        let caches = AccountUsageCaches::default();
         let first = std::path::PathBuf::from("/tmp/codey-usage/acct_1.json");
         let second = std::path::PathBuf::from("/tmp/codey-usage/acct_2.json");
 
-        let first_cache = caches.for_auth_path(&first) as *const AccountUsageCache;
+        let first_cache = caches.cache_for_auth_path(&first);
+        let second_cache = caches.cache_for_auth_path(&second);
         assert!(
-            std::ptr::eq(first_cache, caches.for_auth_path(&first)),
+            Arc::ptr_eq(&first_cache, &caches.cache_for_auth_path(&first)),
             "the same credential document reuses one cache entry"
         );
         assert!(
-            !std::ptr::eq(first_cache, caches.for_auth_path(&second)),
+            !Arc::ptr_eq(&first_cache, &second_cache),
             "a second account never reuses the first account cache entry"
         );
+        // Holding account A's lock must not block acquiring account B's lock.
+        {
+            let _first_guard = first_cache.blocking_lock();
+            assert!(
+                second_cache.try_lock().is_ok(),
+                "different account caches lock independently"
+            );
+        }
 
         for index in 0..MAX_ACCOUNT_USAGE_CACHES + 4 {
             let path = std::path::PathBuf::from(format!("/tmp/codey-usage/acct_{index}.json"));
             caches
-                .for_auth_path(&path)
+                .cache_for_auth_path(&path)
+                .blocking_lock()
                 .record_failure("offline".into(), Instant::now());
         }
         assert!(
-            caches.caches.len() <= MAX_ACCOUNT_USAGE_CACHES,
+            caches.inner.lock().unwrap().caches.len() <= MAX_ACCOUNT_USAGE_CACHES,
             "the cache map stays bounded"
         );
     }
 
     #[test]
     fn usage_caches_evict_only_the_least_recently_used_credential_file() {
-        let mut caches = AccountUsageCaches::default();
+        let caches = AccountUsageCaches::default();
         let oldest = "/tmp/codey-usage/oldest.json";
         let recent = "/tmp/codey-usage/recent.json";
         caches
-            .for_auth_path(Path::new(oldest))
+            .cache_for_auth_path(Path::new(oldest))
+            .blocking_lock()
             .record_failure("offline".into(), Instant::now());
         caches
-            .for_auth_path(Path::new(recent))
+            .cache_for_auth_path(Path::new(recent))
+            .blocking_lock()
             .record_failure("offline".into(), Instant::now());
         for index in 0..MAX_ACCOUNT_USAGE_CACHES - 2 {
             let path = format!("/tmp/codey-usage/fill_{index}.json");
-            caches.for_auth_path(Path::new(&path));
+            caches.cache_for_auth_path(Path::new(&path));
         }
-        assert_eq!(caches.caches.len(), MAX_ACCOUNT_USAGE_CACHES);
+        assert_eq!(
+            caches.inner.lock().unwrap().caches.len(),
+            MAX_ACCOUNT_USAGE_CACHES
+        );
         // 再次读取 recent，让最早建立的 oldest 成为唯一的淘汰候选。
-        caches.for_auth_path(Path::new(recent));
-        caches.for_auth_path(Path::new("/tmp/codey-usage/overflow.json"));
+        caches.cache_for_auth_path(Path::new(recent));
+        caches.cache_for_auth_path(Path::new("/tmp/codey-usage/overflow.json"));
 
-        assert_eq!(caches.caches.len(), MAX_ACCOUNT_USAGE_CACHES);
+        let inner = caches.inner.lock().unwrap();
+        assert_eq!(inner.caches.len(), MAX_ACCOUNT_USAGE_CACHES);
         assert!(
-            !caches.caches.contains_key(oldest),
+            !inner.caches.contains_key(oldest),
             "超过上限时只淘汰最久未使用的凭据缓存"
         );
-        assert!(caches.caches.contains_key(recent));
-        assert!(caches.caches.contains_key("/tmp/codey-usage/overflow.json"));
+        assert!(inner.caches.contains_key(recent));
+        assert!(inner.caches.contains_key("/tmp/codey-usage/overflow.json"));
     }
 
     #[test]

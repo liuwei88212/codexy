@@ -246,6 +246,7 @@ fn windows_app_dir_supports_packaged_activation(app_dir: &std::path::Path) -> bo
 }
 
 pub(super) struct CodexLaunchOptions<'a> {
+    pub catalog_pointer: Option<&'a std::path::Path>,
     #[cfg(windows)]
     pub local_router_enabled: bool,
     pub gpu_launch_mode: GpuLaunchMode,
@@ -304,6 +305,7 @@ pub(super) async fn spawn_codex(
                 subagent_gate_active,
                 runtime_config_overrides,
                 misc_model.as_deref(),
+                options.catalog_pointer,
             )
             .await
             {
@@ -540,6 +542,7 @@ pub(super) async fn spawn_codex(
             subagent_gate_active,
             runtime_config_overrides,
             misc_model.as_deref(),
+            options.catalog_pointer,
         )
         .await
         .map_err(recovery::recoverable)?;
@@ -1166,6 +1169,7 @@ async fn prepare_cli_wrapper(
     subagent_gate_active: bool,
     runtime_config_overrides: &[String],
     misc_model: Option<&str>,
+    catalog_pointer: Option<&std::path::Path>,
 ) -> Result<CliWrapperLaunch> {
     let codey = std::env::current_exe().context("定位 Codey 兼容执行器失败")?;
     let source =
@@ -1230,6 +1234,12 @@ async fn prepare_cli_wrapper(
             marker_path.to_string_lossy().to_string(),
         ),
     ];
+    if let Some(path) = catalog_pointer {
+        environment.push((
+            crate::codex_startup_patch::CLI_WRAPPER_CATALOG_ENV.to_string(),
+            path.to_string_lossy().into_owned(),
+        ));
+    }
     let input_relay_required = crate::codex_startup_patch::app_server_input_relay_required(
         runtime_config_overrides,
         misc_model,

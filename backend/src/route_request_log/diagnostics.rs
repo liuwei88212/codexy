@@ -90,4 +90,46 @@ pub(crate) struct UpstreamAttemptLog {
     pub status_code: Option<u16>,
     pub outcome: AttemptOutcome,
     pub phase: AttemptPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<UploadSummary>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UploadSummary {
+    pub original_bytes: u64,
+    pub encoded_bytes: u64,
+    pub submitted_bytes: u64,
+    pub connect_retries: u32,
+    pub history_expanded: bool,
+    pub zstd: bool,
+}
+
+// 只统计交给 HTTP 协议栈的正文或已发出的 WebSocket 消息。不是 TLS 字节或 VPN 账单。
+#[derive(Debug, Default)]
+pub(crate) struct UploadProgress {
+    submitted_bytes: std::sync::atomic::AtomicU64,
+    connect_retries: std::sync::atomic::AtomicU32,
+}
+
+impl UploadProgress {
+    pub(crate) fn submitted(&self, bytes: usize) {
+        self.submitted_bytes
+            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.submitted_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn retried(&self) {
+        self.connect_retries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn retries(&self) -> u32 {
+        self.connect_retries
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
 }

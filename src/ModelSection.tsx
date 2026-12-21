@@ -163,7 +163,7 @@ type RouteDraftErrors = {
   upstreamProxy: string;
 };
 
-// 官方线路的编辑入口调整连接与并发设置，模型列举交给同步入口。
+// 官方线路的编辑入口调整线路设置，模型列举交给同步入口。
 type OfficialRouteDialogScope = "settings" | "models";
 
 const UPSTREAM_PROXY_TOOLTIP_CONTENT = (
@@ -1341,13 +1341,13 @@ function ModelSectionComponent({
               <div className="route-setting-title">
                 <RefreshCw size={14} className="route-auxiliary-icon" aria-hidden="true" />
                 <strong>会话重试</strong>
-                <Tooltip content="每轮请求的流式错误重试次数；切换传输方式时可能另行计数，不等于总请求上限。保存并重启 Codex 后生效" position="top">
+                <Tooltip content="每轮请求的流式错误重试次数；切换传输方式时可能另行计数，不等于总请求上限。修改不会影响正在发送的请求。" position="top">
                   <span className="route-auxiliary-help-trigger" aria-label="会话重试说明">
                     <IconInfoCircle size={13} className="route-auxiliary-help" aria-hidden="true" />
                   </span>
                 </Tooltip>
               </div>
-              <p>每轮请求的流式错误重试次数（0–100），保存并重启 Codex 后生效</p>
+              <p>每轮请求的流式错误重试次数（0–100），生效状态以保存提示为准</p>
             </div>
             <div className="route-setting-control">
               <NumberInput
@@ -1839,6 +1839,7 @@ function ModelSectionComponent({
                   />
                 </div>
 
+
                 {routeDraft.upstreamProtocol === "openaiResponses" && (
                   <div className="route-field route-editor-span-all">
                     <div className="route-protocol-section-header">
@@ -1925,7 +1926,7 @@ function ModelSectionComponent({
                                 <IconBolt size={14} />
                               </span>
                               <strong className="route-option-title">WebSocket</strong>
-                              <Tooltip content="优先尝试复用长连接；使用代理或连接失败时转为流式 HTTP。能力变更需重启 Codex，实际速度取决于上游和网络。">
+                              <Tooltip content="优先尝试复用长连接；使用代理或连接失败时转为流式 HTTP。变更不打断当前请求，实际速度取决于上游和网络。">
                                 <span className="route-option-info-trigger" aria-label="WebSocket 详细说明">
                                   <IconInfoCircle size={13} />
                                 </span>

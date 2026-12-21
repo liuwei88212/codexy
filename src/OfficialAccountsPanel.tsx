@@ -9,18 +9,39 @@ import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, 
 import { maskEmail } from "./sensitiveText";
 import type { Confirmation, OfficialAccount, OfficialAccountsResult } from "./App.types";
 
+type Subscription = { subscriptionExpiresAt: number | null; error?: string };
+type SubscriptionCacheEntry = { key: string; until: number; result: Subscription };
+
 type AccountUsageSnapshot = {
   status: string; message?: string; reason?: string; fetchedAt?: number; stale?: boolean;
   // 官方额度接口随额度一起返回的当前套餐，比账号记录里添加账号时的快照新。
   planType?: string;
+  authGeneration?: number;
+  subscription?: Subscription | "loading";
   primary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
   secondary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
+  // 可手动重置额度的次数；expiresAt 为各次未过期的过期时间，明细不可用时为空。
+  resetCredits?: ResetCredits | null;
 };
+
+type ResetCredits = { availableCount: number; nextExpiresAt?: number; expiresAt?: number[] };
 
 type LoginStart = { loginId: string; authUrl: string; browserOpened?: boolean };
 
 // 账号较多时连续额度查询容易触发官方风控，逐条读取之间留出间隔。
 const USAGE_QUERY_STAGGER_MS = 200;
+const SUBSCRIPTION_CACHE_MS = 15 * 60_000;
+const SUBSCRIPTION_RETRY_MS = 60_000;
+// 与页头一致：最近一次重置在 18 小时内过期时提示。
+const RESET_CREDIT_EXPIRING_MS = 18 * 60 * 60_000;
+
+function createUsageSession() {
+  return {
+    cancelled: false,
+    subscriptionQueue: Promise.resolve(),
+    requests: new Map<string, number>(),
+  };
+}
 
 function normalizePlan(plan?: string) {
   const value = plan?.trim().toLowerCase() || "";
@@ -50,6 +71,16 @@ function planTagClass(plan?: string) {
   if (p === "promax") return "official-account-plan-badge is-pro is-pro-500";
   if (p === "team" || p === "business" || p === "enterprise") return "official-account-plan-badge is-team";
   return "official-account-plan-badge is-default";
+}
+
+function formatSubscriptionExpiry(subscription: Subscription | "loading") {
+  if (subscription === "loading") return "正在查询到期时间…";
+  if (subscription.error) return "到期时间查询失败";
+  if (subscription.subscriptionExpiresAt === null) return "官方未提供到期时间";
+  const date = new Date(subscription.subscriptionExpiresAt * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  return `套餐到期 ${day} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function formatSpecificResetTime(resetsAt?: number): { full: string; short: string; exact: string; relative: string } | null {
@@ -123,6 +154,34 @@ function invalidUsageSnapshot(account: OfficialAccount): AccountUsageSnapshot {
   };
 }
 
+function ResetCreditsLine({ credits }: { credits: ResetCredits }) {
+  const count = Math.max(0, Math.round(credits.availableCount));
+  const now = Date.now();
+  const expiries = (credits.expiresAt?.length ? credits.expiresAt : credits.nextExpiresAt ? [credits.nextExpiresAt] : [])
+    .filter((timestamp) => timestamp * 1000 > now)
+    .sort((a, b) => a - b)
+    .slice(0, count);
+  const expiring = expiries.length > 0 && expiries[0] * 1000 - now <= RESET_CREDIT_EXPIRING_MS;
+  const next = formatSpecificResetTime(expiries[0]);
+  const unknown = count - expiries.length;
+  const line = (
+    <span className={`official-account-reset-credits${expiring ? " is-expiring" : ""}`} tabIndex={count > 0 ? 0 : undefined}>
+      <span>可手动重置 {count} 次</span>
+      {count > 0 && <span>{next ? `最近 ${next.exact} 过期` : "过期时间未知"}</span>}
+    </span>
+  );
+  if (!count) return line;
+  const tip = (
+    <div className="official-account-credits-tip">
+      {expiries.map((timestamp, index) => (
+        <span key={index}>第 {index + 1} 次：{formatSpecificResetTime(timestamp)?.exact} 过期</span>
+      ))}
+      {unknown > 0 && <span>{unknown} 次未提供过期时间</span>}
+    </div>
+  );
+  return <Tooltip content={tip} asChild>{line}</Tooltip>;
+}
+
 function UsageLine({
   snapshot,
   onRetry,
@@ -153,9 +212,10 @@ function UsageLine({
   const windows = [snapshot.primary, snapshot.secondary].filter(
     (window): window is NonNullable<typeof window> => Boolean(window),
   );
-  if (windows.length === 0) return <small className="official-account-usage is-muted">官方未返回额度窗口</small>;
+  const credits = snapshot.resetCredits;
   return (
     <div className="official-account-usage-grid">
+      {windows.length === 0 && <small className="official-account-usage is-muted">官方未返回额度窗口</small>}
       {windows.map((window, index) => {
         const remainingPercent = Math.max(0, Math.min(100, 100 - Math.round(window.usedPercent)));
         const resetInfo = formatSpecificResetTime(window.resetsAt);
@@ -205,7 +265,8 @@ function UsageLine({
           </div>
         );
       })}
-      {snapshot.stale ? <span className="official-account-usage-stale">上次成功数据</span> : null}
+      {credits && Number.isFinite(credits.availableCount) && <ResetCreditsLine credits={credits} />}
+      {snapshot.stale ? <span className="official-account-usage-stale">额度刷新失败，显示上次成功数据</span> : null}
     </div>
   );
 }
@@ -241,7 +302,9 @@ export function OfficialAccountsPanel({
   const [pending, setPending] = useState<string | null>(null);
   const [confirmAccount, setConfirmAccount] = useState<OfficialAccount | null>(null);
   const [usages, setUsages] = useState<Record<string, AccountUsageSnapshot | null>>({});
-  const [usagePending, setUsagePending] = useState<Record<string, number>>({});
+  const [usagePending, setUsagePending] = useState<Record<string, boolean>>({});
+  const usageSession = useRef(createUsageSession());
+  const subscriptions = useRef(new Map<string, SubscriptionCacheEntry>());
   const [login, setLogin] = useState<LoginStart | null>(null);
   const [loginError, setLoginError] = useState("");
   const [copied, setCopied] = useState(false);
@@ -264,53 +327,95 @@ export function OfficialAccountsPanel({
   const accountsRef = useRef<OfficialAccount[]>([]);
   accountsRef.current = accounts ?? [];
 
-  const refreshUsage = useCallback(async (accountId: string, force: boolean, isCancelled: () => boolean = () => false) => {
-    if (isCancelled()) return;
-    setUsagePending((current) => ({ ...current, [accountId]: (current[accountId] ?? 0) + 1 }));
+  const refreshUsage = useCallback(async (accountId: string, force: boolean) => {
+    const session = usageSession.current;
+    const previous = session.requests.get(accountId) ?? 0;
+    if (session.cancelled || (!force && previous > 0)) return;
+    // 手动刷新取代同一账号尚未开始的自动查询，旧结果也不能写回缓存。
+    const request = previous + 1;
+    session.requests.set(accountId, request);
+    const isCurrent = () => !session.cancelled && session.requests.get(accountId) === request;
+    const setLoading = (loading: boolean) => {
+      if (isCurrent()) setUsagePending((current) => ({ ...current, [accountId]: loading }));
+    };
+    setLoading(true);
     setUsages((current) => ({ ...current, [accountId]: current[accountId] ?? null }));
     try {
-      const snapshot = await invoke<AccountUsageSnapshot>("query_official_account_usage", {
+      const usage = await invoke<AccountUsageSnapshot>("query_official_account_usage", {
         accountId,
         forceRefresh: force,
       });
-      if (isCancelled()) return;
+      if (!isCurrent()) return;
+      const known = accountsRef.current.find((account) => account.id === accountId);
+      const plan = normalizePlan(usage.planType || known?.planType);
+      const canQuery = known && !known.invalid && !usage.reason && plan !== "free";
+      const key = `${known?.addedAt}:${usage.authGeneration}:${plan}`;
+      const cached = subscriptions.current.get(accountId);
+      const snapshot = { ...usage };
+      // 手动刷新可跳过成功缓存，失败后仍需等待短暂的重试间隔。
+      if (canQuery && cached?.key === key && cached.until > Date.now() && (!force || cached.result.error)) {
+        snapshot.subscription = cached.result;
+      } else {
+        subscriptions.current.delete(accountId);
+        if (canQuery && (force || (usage.status === "ok" && !usage.stale))) {
+          snapshot.subscription = "loading";
+        }
+      }
       setUsages((current) => ({ ...current, [accountId]: snapshot }));
       // 后端确认账号失效后重算线路：卡片随即标红、隐藏切换默认入口，失效
       // 账号的线路同时从列表里移除。只在状态发生变化时重算一次，已标记失效的
       // 账号再次返回失效原因不会重复触发。
-      const known = accountsRef.current.find((account) => account.id === accountId);
       const becameInvalid =
         snapshot.reason === "official_account_invalid" && !known?.invalid;
       const recovered = Boolean(known?.invalid) && snapshot.status === "ok";
       if (becameInvalid || recovered) {
         void refreshRoutes();
       }
+      if (snapshot.subscription !== "loading") return;
+
+      // 等待其他账号的订阅时仍可手动刷新，只在当前账号实际查询时禁用按钮。
+      const querySubscription = async () => {
+        if (!isCurrent()) return;
+        if (!force) setLoading(true);
+        let result: Subscription;
+        try {
+          result = await invoke<Subscription>("query_official_account_subscription", { accountId });
+        } catch (error) {
+          result = { subscriptionExpiresAt: null, error: errorText(error) };
+        }
+        if (!isCurrent()) return;
+        if (!force) setLoading(false);
+        const expiresAt = result.subscriptionExpiresAt;
+        const until = Date.now() + (result.error ? SUBSCRIPTION_RETRY_MS : SUBSCRIPTION_CACHE_MS);
+        subscriptions.current.set(accountId, {
+          key, result, until: expiresAt === null ? until : Math.min(until, expiresAt * 1000),
+        });
+        setUsages((current) => ({ ...current, [accountId]: { ...snapshot, subscription: result } }));
+      };
+      if (force) await querySubscription();
+      else session.subscriptionQueue = session.subscriptionQueue.then(querySubscription);
     } catch (error) {
-      if (isCancelled()) return;
+      if (!isCurrent()) return;
       setUsages((current) => ({ ...current, [accountId]: { status: "error", message: errorText(error) } }));
     } finally {
-      if (!isCancelled()) {
-        setUsagePending((current) => ({ ...current, [accountId]: Math.max(0, (current[accountId] ?? 0) - 1) }));
-      }
+      setLoading(false);
     }
   }, [refreshRoutes]);
 
-  // 官方额度和套餐只在「线路与模型」菜单打开期间获取：每次打开都按当前账号
-  // 列表重取一遍（后端 60 秒缓存之外的请求会真的打到官方），菜单关闭后不再
-  // 后台轮询，账号卡片里的套餐也只在打开菜单时更新。查询跟随账号 id 与失效
-  // 状态，检测到失效后重读列表不会重启整轮查询。
+  // 只在账号面板打开时按序查询，切走或替换账号时取消旧列表的后续查询。
   const accountListKey =
-    accounts?.map((account) => `${account.id}:${account.invalid ? 1 : 0}`).join("\n") ?? "";
+    accounts?.map((account) => `${account.id}:${account.addedAt}:${account.invalid ? 1 : 0}`).join("\n") ?? "";
   useEffect(() => {
     if (!active) return;
     const list = accountsRef.current;
     if (list.length === 0) return;
-    let cancelled = false;
+    const session = createUsageSession();
+    usageSession.current = session;
     void (async () => {
-      // 逐个账号顺序读取额度，并在两次请求之间留出间隔，避免同时向官方接口发起多个请求。
+      // 额度和订阅各自串行、两队列可并行，慢订阅不会延误其他账号的额度。
       let queried = 0;
       for (const account of list) {
-        if (cancelled) return;
+        if (session.cancelled) return;
         if (account.invalid) {
           // 失效账号不再查询额度，卡片直接显示本地失效原因。
           setUsages((current) => ({ ...current, [account.id]: invalidUsageSnapshot(account) }));
@@ -318,14 +423,14 @@ export function OfficialAccountsPanel({
         }
         if (queried > 0) {
           await new Promise((resolve) => setTimeout(resolve, USAGE_QUERY_STAGGER_MS));
-          if (cancelled) return;
+          if (session.cancelled) return;
         }
         queried += 1;
-        await refreshUsage(account.id, false, () => cancelled);
+        await refreshUsage(account.id, false);
       }
     })();
     return () => {
-      cancelled = true;
+      session.cancelled = true;
       setUsagePending({});
     };
   }, [active, accountListKey, refreshUsage]);
@@ -661,6 +766,7 @@ export function OfficialAccountsPanel({
             const plan = formatPlan(planType);
             const usageLoading = Boolean(usagePending[account.id]);
             const usageSnapshot = usages[account.id] ?? null;
+            const subscription = usageSnapshot?.subscription;
             const siwcStatus = account.siwcStatus ?? "none";
             const siwcBusy = pending === `siwc:${account.id}` || pending === `siwc-remove:${account.id}`;
             // 后端标记失效或额度查询刚发现凭据被拒时，额度行换成失效交互。
@@ -774,6 +880,11 @@ export function OfficialAccountsPanel({
                             ) : null}
                             <span>{plan}</span>
                           </span>
+                        )}
+                        {!usageInvalid && subscription && (
+                          <small className="official-account-expiry" title={subscription === "loading" ? undefined : subscription.error}>
+                            {formatSubscriptionExpiry(subscription)}
+                          </small>
                         )}
                         {account.invalid && (
                           <Badge variant="destructive" title={account.invalidReason}>

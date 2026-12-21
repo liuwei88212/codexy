@@ -15,7 +15,7 @@ pub(crate) fn random_wechat_uin() -> String {
 }
 
 pub(crate) fn client_version() -> String {
-    let mut components = env!("CARGO_PKG_VERSION")
+    let mut components = env!("CODEY_APP_VERSION")
         .split('.')
         .map(|part| part.parse::<u32>().unwrap_or(0));
     let major = components.next().unwrap_or(0) & 0xff;
@@ -26,8 +26,8 @@ pub(crate) fn client_version() -> String {
 
 pub(crate) fn base_info() -> Value {
     json!({
-        "channel_version": env!("CARGO_PKG_VERSION"),
-        "bot_agent": format!("Codey/{}", env!("CARGO_PKG_VERSION")),
+        "channel_version": env!("CODEY_APP_VERSION"),
+        "bot_agent": format!("Codey/{}", env!("CODEY_APP_VERSION")),
     })
 }
 

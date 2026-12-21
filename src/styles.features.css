@@ -46,7 +46,8 @@
   flex-shrink: 0;
 }
 
-.launch-proxy-section {
+.launch-proxy-section,
+.code-tools-section {
   margin-bottom: 32px;
 }
 
@@ -253,6 +254,52 @@
 .fastctx-disabled-switch-tooltip:focus-visible {
   outline: 2px solid rgba(0, 122, 255, 0.45);
   outline-offset: 3px;
+}
+
+.olem-options {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 12px;
+  border-top: 1px solid var(--codey-border-subtle);
+  margin-top: 12px;
+  padding: 12px 0 2px 16px;
+}
+
+.olem-option,
+.olem-usage dl > div,
+.olem-usage-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.olem-option small,
+.olem-usage small {
+  display: block;
+  color: var(--codey-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.olem-usage dl {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 14px;
+  background: var(--codey-canvas);
+  border-radius: 10px;
+}
+
+.olem-usage dd {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.olem-usage dl > div:last-child {
+  border-top: 1px solid var(--codey-border-subtle);
+  padding-top: 10px;
 }
 
 .subagent-policy-body {
@@ -1234,7 +1281,694 @@
   align-self: start;
 }
 
-/* 扩展列表状态筛选 */
+/* MCP 与 Skill 管理 */
+.extension-feed {
+  display: flex;
+  flex-direction: column;
+  margin-inline: 0;
+  border: 0;
+  border-top: 1px solid var(--codey-border-subtle);
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.extension-feed-item {
+  padding: 12px 0;
+  transition: background-color 140ms ease;
+  position: relative;
+  isolation: isolate;
+}
+
+.extension-feed-item::before {
+  position: absolute;
+  z-index: -1;
+  inset: -1px -8px;
+  border-radius: 10px;
+  content: "";
+  pointer-events: none;
+}
+
+.extension-feed-item:hover::before {
+  background: rgba(var(--codey-ink-rgb), 0.04);
+}
+
+.extension-feed-item + .extension-feed-item {
+  border-top: 1px solid var(--codey-border-subtle);
+}
+
+.extension-feed-item.is-selected::before {
+  background: var(--codey-blue-soft);
+}
+
+/* 顶部范围与工作区上下文面板 */
+.extension-workspace-bar {
+  display: flex;
+  flex-direction: column;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.extension-workspace-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 0 0 8px;
+}
+
+.extension-scope-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+/* 紧凑分段切换器 */
+.extension-scope-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--codey-surface-sunken);
+  border: 0;
+  flex-shrink: 0;
+}
+
+.extension-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--codey-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.extension-scope-pill:hover:not(:disabled):not(.active) {
+  color: var(--codey-text);
+}
+
+.extension-scope-pill.active {
+  background: var(--codey-surface-elevated);
+  color: var(--codey-text);
+  font-weight: 500;
+  box-shadow: var(--codey-card-shadow);
+}
+
+.extension-scope-pill:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.extension-scope-pill:focus-visible {
+  outline: 2px solid var(--codey-blue);
+  outline-offset: 1px;
+}
+
+/* 范围路径与统计概览标签 */
+.extension-scope-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.extension-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--codey-surface-sunken);
+  border: 0;
+  color: var(--codey-muted);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.extension-stat-pill strong {
+  color: var(--codey-text);
+  font-weight: 600;
+}
+
+.extension-stat-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--codey-subtle);
+  flex-shrink: 0;
+}
+
+.extension-stat-dot.is-enabled {
+  background: var(--codey-green-soft);
+}
+
+.extension-stat-dot.is-invalid {
+  background: var(--codey-red-soft);
+}
+
+/* 项目路径选择子栏 */
+.extension-project-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0 12px;
+  border-top: 1px solid var(--codey-border-subtle);
+  background: transparent;
+}
+
+.extension-project-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 范围与配置路径折叠条 */
+.extension-config-disclosure {
+  border-top: 1px solid var(--codey-border-subtle);
+  border-bottom: 1px solid var(--codey-border-subtle);
+  background: transparent;
+  font-size: 12.5px;
+  color: var(--codey-muted);
+}
+
+.extension-config-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 0;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: color 140ms ease;
+}
+
+.extension-config-summary::-webkit-details-marker {
+  display: none;
+}
+
+.extension-config-summary:hover {
+  color: var(--codey-text);
+}
+
+.extension-config-summary:focus-visible {
+  outline: 2px solid var(--codey-blue);
+  outline-offset: -2px;
+}
+
+.extension-config-details-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px 16px;
+  padding: 8px 0 12px;
+  border-top: 0;
+  background: transparent;
+}
+
+.extension-config-detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.extension-config-detail-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--codey-subtle);
+}
+
+.extension-config-detail-value {
+  font-size: 12.5px;
+  color: var(--codey-text-soft);
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+/* 聚合折叠提示条（单条直显、多条或符号链接跳过按需展开） */
+.extension-warning-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 0;
+  background: var(--codey-amber-soft);
+  color: var(--codey-amber);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.extension-warning-disclosure {
+  border: 0;
+  border-radius: 10px;
+  background: var(--codey-amber-soft);
+  color: var(--codey-amber);
+  font-size: 12.5px;
+  overflow: hidden;
+}
+
+.extension-warning-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  line-height: 1.45;
+  transition: background-color 140ms ease;
+}
+
+.extension-warning-summary::-webkit-details-marker {
+  display: none;
+}
+
+.extension-warning-summary:hover {
+  background: color-mix(in srgb, var(--codey-amber) 7%, transparent);
+}
+
+.extension-warning-summary:focus-visible {
+  outline: 2px solid var(--codey-blue);
+  outline-offset: -2px;
+}
+
+.extension-warning-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 500;
+  opacity: 0.9;
+}
+
+.extension-warning-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--codey-amber-border);
+  background: color-mix(in srgb, var(--codey-card) 70%, transparent);
+  color: var(--codey-text-soft);
+}
+
+.extension-warning-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--codey-amber);
+}
+
+.extension-warning-list-item {
+  word-break: break-word;
+}
+
+.extension-warning-symlink-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.extension-warning-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--codey-muted);
+}
+
+.extension-warning-paths {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.extension-warning-path-item {
+  display: flex;
+  align-items: center;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--codey-surface-muted);
+  border: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--codey-text-soft);
+}
+
+/* 筛选与搜索工具栏 */
+.extension-filter-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.extension-filter-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.extension-filter-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 320px;
+}
+
+.extension-filter-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-height: 32px;
+}
+
+/* 批量操作上下文横幅 */
+.extension-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 6px 8px 6px 14px;
+  border-radius: 10px;
+  border: 0;
+  background: var(--codey-blue-soft);
+  animation: codey-panel-enter 140ms ease-out;
+}
+
+/* MCP / Skill 结构化卡片列表 */
+/* MCP / Skill 列表：平铺行，发丝线分隔；选中与异常只用浅色填充提示。 */
+.extension-card-list.extension-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin-inline: 0;
+  border: 0;
+  border-top: 1px solid var(--codey-border-subtle);
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.extension-card-list > .extension-feed-item.extension-item-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  transition: background-color 140ms ease;
+}
+
+.extension-card-list > .extension-feed-item.extension-item-card + .extension-feed-item.extension-item-card {
+  border-top: 1px solid var(--codey-border-subtle);
+}
+
+.extension-card-list > .extension-feed-item.extension-item-card.is-selected::before {
+  background: var(--codey-blue-soft);
+}
+
+.extension-card-list > .extension-feed-item.extension-item-card.is-invalid:not(.is-selected)::before {
+  background: var(--codey-red-soft);
+}
+
+.extension-card-list > .extension-feed-item.extension-item-card.is-selected,
+.extension-card-list > .extension-feed-item.extension-item-card.is-invalid,
+.extension-card-list > .extension-feed-item.extension-item-card.is-selected + .extension-feed-item.extension-item-card,
+.extension-card-list > .extension-feed-item.extension-item-card.is-invalid + .extension-feed-item.extension-item-card {
+  border-top-color: transparent;
+}
+
+/* 行内次要操作默认安静，悬停到整行时才显出浅灰胶囊底。 */
+.extension-item-actions .button--outline {
+  --button-bg: transparent;
+}
+
+.extension-feed-item:hover .extension-item-actions .button--outline,
+.extension-feed-item:focus-within .extension-item-actions .button--outline {
+  --button-bg: var(--codey-surface-sunken);
+}
+
+.extension-item-actions .button--ghost {
+  color: var(--codey-muted);
+}
+
+.extension-item-actions .button--ghost:hover:not(:disabled) {
+  color: var(--codey-text);
+}
+
+/* 卡片克制圆角方标图标 + 状态角标 */
+.extension-item-avatar {
+  position: relative;
+  display: flex;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--codey-surface-sunken);
+  color: var(--codey-muted);
+  border: 0;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.extension-item-avatar.is-active {
+  background: var(--codey-surface-sunken);
+  color: var(--codey-text);
+}
+
+.extension-item-avatar.is-active.tone-blue {
+  background: var(--codey-blue-soft);
+  color: var(--codey-blue);
+}
+
+.extension-item-avatar.is-active.tone-purple {
+  background: var(--codey-purple-soft);
+  color: var(--codey-purple);
+}
+
+.extension-item-avatar.is-active.tone-green {
+  background: var(--codey-green-soft);
+  color: var(--codey-green);
+}
+
+.extension-item-avatar.is-active.tone-amber {
+  background: var(--codey-amber-soft);
+  color: var(--codey-amber);
+}
+
+.extension-item-avatar-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--codey-card);
+  background: var(--codey-subtle);
+}
+
+.extension-item-avatar-dot.is-on {
+  background: var(--codey-green-soft);
+}
+
+.extension-item-avatar-dot.is-invalid {
+  background: var(--codey-red-soft);
+}
+
+.extension-item-avatar-dot.is-unknown {
+  background: var(--codey-amber-soft);
+}
+
+/* 卡片标题与标签 */
+.extension-item-title-btn {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--codey-text);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: color 130ms ease;
+}
+
+.extension-item-title-btn:hover:not(:disabled) {
+  color: var(--codey-blue);
+}
+
+.extension-item-title-btn:disabled {
+  cursor: default;
+}
+
+.extension-item-title-btn:focus-visible {
+  outline: 2px solid var(--codey-blue);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.extension-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--codey-surface-sunken);
+  color: var(--codey-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.extension-tag.is-mono {
+  font-family: var(--codey-font-mono);
+  font-weight: 500;
+}
+
+.extension-tag.is-blue {
+  background: var(--codey-blue-soft);
+  color: var(--codey-blue);
+}
+
+.extension-tag.is-green {
+  background: var(--codey-green-soft);
+  color: var(--codey-green);
+}
+
+.extension-tag.is-amber {
+  background: var(--codey-amber-soft);
+  color: var(--codey-amber);
+}
+
+.extension-tag.is-purple {
+  background: var(--codey-purple-soft);
+  color: var(--codey-purple);
+}
+
+/* 卡片底部元数据与操作栏 */
+.extension-item-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 14px;
+  margin-top: 6px;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.extension-meta-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  flex: 1 1 240px;
+  font-size: 12.5px;
+  color: var(--codey-muted);
+}
+
+.extension-path-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: min(100%, 340px);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--codey-subtle);
+  font-family: var(--codey-font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.extension-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+/* 分页底栏 */
+.extension-pagination-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 10px 0 0;
+  border-radius: 0;
+  border: 0;
+  border-top: 1px solid var(--codey-border-subtle);
+  background: transparent;
+  font-size: 12.5px;
+  color: var(--codey-muted);
+}
+
+@container settings-content (max-width: 600px) {
+  .extension-card-list > .extension-feed-item.extension-item-card {
+    padding-block: 12px;
+  }
+
+  .extension-scope-meta {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .extension-path-pill {
+    max-width: 220px;
+  }
+}
+
+/* 扩展列表状态筛选 — 收敛过滤标签 */
 .extension-status-chips {
   display: inline-flex;
   flex-wrap: wrap;
@@ -1246,21 +1980,21 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 6px 0 11px;
-  border: 1px solid var(--codey-border);
+  height: 26px;
+  padding: 0 7px 0 11px;
+  border: 0;
   border-radius: 999px;
-  background: var(--codey-card);
-  color: var(--mac-text-secondary);
-  font-size: 12px;
-  font-weight: 550;
+  background: transparent;
+  color: var(--codey-muted);
+  font-size: 12.5px;
+  font-weight: 500;
   cursor: pointer;
-  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .extension-status-chip:hover {
-  border-color: var(--codey-border-strong);
-  color: var(--mac-text-primary);
+  background: rgba(var(--codey-ink-rgb), 0.06);
+  color: var(--codey-text);
 }
 
 .extension-status-chip:focus-visible {
@@ -1269,25 +2003,23 @@
 }
 
 .extension-status-chip-count {
-  min-width: 20px;
-  padding: 0 6px;
+  min-width: 18px;
+  padding: 0 5px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--mac-text-primary) 7%, transparent);
-  font-size: 11px;
-  font-weight: 650;
-  line-height: 18px;
+  background: transparent;
+  color: var(--mac-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
 
+/* 选中的筛选项采用中性浅灰高亮，避免纯黑或纯白高反差胶囊。 */
 .extension-status-chip[aria-pressed="true"] {
-  border-color: var(--mac-text-primary);
-  background: var(--mac-text-primary);
-  color: var(--codey-card);
-}
-
-.extension-status-chip[aria-pressed="true"] .extension-status-chip-count {
-  background: color-mix(in srgb, var(--codey-card) 22%, transparent);
+  background: rgba(var(--codey-ink-rgb), 0.08);
+  color: var(--codey-text);
+  font-weight: 600;
 }
 
 .extension-status-chip.is-enabled .extension-status-chip-count {
@@ -1296,10 +2028,6 @@
 
 .extension-status-chip.is-invalid .extension-status-chip-count {
   color: var(--codey-red);
-}
-
-.extension-status-chip[aria-pressed="true"] .extension-status-chip-count {
-  color: inherit;
 }
 
 /* Codey 插件卡片 */

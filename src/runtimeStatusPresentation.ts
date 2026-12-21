@@ -24,6 +24,7 @@ type OptimizationRuntimeStatus = Pick<
   | "running"
   | "injectionScripts"
   | "fastContextToolsActive"
+  | "olemActive"
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
@@ -97,6 +98,16 @@ export function buildEnabledOptimizationFeatures(
       icon: "database",
       name: "写盘保护",
       detail: protectionDetail,
+      sourceLabel: "Codey",
+    });
+  }
+
+  if (status.running && status.olemActive) {
+    appliedFeatures.unshift({
+      id: "olem-code-tools",
+      icon: "code",
+      name: "Olem 代码智能工具",
+      detail: "当前运行实例已注册内置 Olem 工具",
       sourceLabel: "Codey",
     });
   }

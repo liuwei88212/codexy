@@ -64,6 +64,7 @@ type OperationsRuntimeStatus = Pick<
   | "maintenance"
   | "injectionScripts"
   | "fastContextToolsActive"
+  | "olemActive"
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
@@ -168,6 +169,7 @@ function OperationsPanelComponent({
       status.activeNotificationChannelCount,
       status.crashpadDiskProtectionActive,
       status.fastContextToolsActive,
+      status.olemActive,
       status.notificationChannelsActive,
       status.running,
       status.subagentOptimizationActive,

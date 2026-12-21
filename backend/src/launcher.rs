@@ -44,6 +44,8 @@ use crate::trace_log_guard;
 mod platform;
 mod process;
 mod recovery;
+mod runtime_catalog;
+use runtime_catalog::LiveCatalog;
 #[cfg(any(windows, test))]
 mod windows_activation;
 #[cfg(any(windows, test))]
@@ -171,10 +173,26 @@ struct SessionMaintenanceSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct RuntimeModelRoute {
+    provider_id: String,
+    name: String,
+    enabled: bool,
+    official_account: bool,
+    supports_auto_review: bool,
+    official_siwc: bool,
+    supports_websockets: bool,
+    supports_native_web_search: bool,
+    supports_remote_compaction: bool,
+    remote_compaction_protocol: crate::config::RemoteCompactionProtocol,
+    upstream_protocol: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeModelConfig {
     model_default_reasoning_efforts_by_provider:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
-    routes: Vec<(String, String, bool, bool, bool)>,
+    routes: Vec<RuntimeModelRoute>,
+    stream_max_retries: u32,
     selected_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
     model_reasoning_efforts_by_provider: std::collections::BTreeMap<
         String,
@@ -187,26 +205,38 @@ pub struct RuntimeModelConfig {
     manual_third_party_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
     declared_official_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
     upstream_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
+    upstream_speed_tiers_by_provider: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, model_catalog::ModelSpeedTiers>,
+    >,
+    model_ultrafast_by_provider:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, bool>>,
     default_model: String,
 }
 
 impl RuntimeModelConfig {
-    /// Equivalent to `*self == Self::from_config(config)` without cloning the
-    /// six model maps; the runtime-status poll calls this on every request.
+    /// 状态轮询只比较已交付快照，避免反复克隆整份模型配置。
     pub fn matches(&self, config: &CodeyConfig) -> bool {
         self.model_default_reasoning_efforts_by_provider
             == config.model_default_reasoning_efforts_by_provider
+            && self.stream_max_retries == config.stream_max_retries
             && self.routes.len() == config.profiles.len()
             && self
                 .routes
                 .iter()
                 .zip(&config.profiles)
                 .all(|(route, profile)| {
-                    route.0 == profile.provider_id()
-                        && route.1 == profile.name
-                        && route.2 == profile.enabled
-                        && route.3 == profile.official_account
-                        && route.4 == profile.supports_auto_review
+                    route.provider_id == profile.provider_id()
+                        && route.name == profile.name
+                        && route.enabled == profile.enabled
+                        && route.official_account == profile.official_account
+                        && route.supports_auto_review == profile.supports_auto_review
+                        && route.official_siwc == profile.official_siwc
+                        && route.supports_websockets == profile.supports_websockets
+                        && route.supports_native_web_search == profile.supports_native_web_search
+                        && route.supports_remote_compaction == profile.supports_remote_compaction
+                        && route.remote_compaction_protocol == profile.remote_compaction_protocol
+                        && route.upstream_protocol == profile.upstream_protocol
                 })
             && self.selected_models_by_provider == config.selected_models_by_provider
             && self.model_context_by_provider == config.model_context_by_provider
@@ -217,6 +247,8 @@ impl RuntimeModelConfig {
             && self.declared_official_models_by_provider
                 == config.declared_official_models_by_provider
             && self.upstream_models_by_provider == config.upstream_models_by_provider
+            && self.upstream_speed_tiers_by_provider == config.upstream_speed_tiers_by_provider
+            && self.model_ultrafast_by_provider == config.model_ultrafast_by_provider
             && self.default_model == config.default_model
     }
 
@@ -225,17 +257,22 @@ impl RuntimeModelConfig {
             model_default_reasoning_efforts_by_provider: config
                 .model_default_reasoning_efforts_by_provider
                 .clone(),
+            stream_max_retries: config.stream_max_retries,
             routes: config
                 .profiles
                 .iter()
-                .map(|profile| {
-                    (
-                        profile.provider_id().to_string(),
-                        profile.name.clone(),
-                        profile.enabled,
-                        profile.official_account,
-                        profile.supports_auto_review,
-                    )
+                .map(|profile| RuntimeModelRoute {
+                    provider_id: profile.provider_id().to_owned(),
+                    name: profile.name.clone(),
+                    enabled: profile.enabled,
+                    official_account: profile.official_account,
+                    supports_auto_review: profile.supports_auto_review,
+                    official_siwc: profile.official_siwc,
+                    supports_websockets: profile.supports_websockets,
+                    supports_native_web_search: profile.supports_native_web_search,
+                    supports_remote_compaction: profile.supports_remote_compaction,
+                    remote_compaction_protocol: profile.remote_compaction_protocol,
+                    upstream_protocol: profile.upstream_protocol.clone(),
                 })
                 .collect(),
             selected_models_by_provider: config.selected_models_by_provider.clone(),
@@ -248,6 +285,8 @@ impl RuntimeModelConfig {
                 .declared_official_models_by_provider
                 .clone(),
             upstream_models_by_provider: config.upstream_models_by_provider.clone(),
+            upstream_speed_tiers_by_provider: config.upstream_speed_tiers_by_provider.clone(),
+            model_ultrafast_by_provider: config.model_ultrafast_by_provider.clone(),
             default_model: config.default_model.clone(),
         }
     }
@@ -296,6 +335,7 @@ pub struct CodeyRuntime {
     pub maintenance: MaintenanceStatus,
     pub applied_config: CodeyConfig,
     applied_model_config: RwLock<AppliedModelConfig>,
+    pub(crate) live_catalog: Option<Arc<LiveCatalog>>,
     applied_subagent_config: RwLock<Arc<RuntimeSubagentConfig>>,
     subagent_route_catalog_installed: bool,
     pub injection_statuses: Arc<RwLock<Arc<[cdp::InjectionScriptStatus]>>>,
@@ -582,6 +622,7 @@ struct StartupModelCatalog {
 }
 
 struct PreparedProviderState {
+    live_catalog: Option<Arc<LiveCatalog>>,
     runtime_config: CodeyConfig,
     runtime_config_overrides: Vec<String>,
 }
@@ -625,9 +666,9 @@ fn route_subagent_model(
 fn should_install_codey_model_catalog(
     official_only: bool,
     catalog_available: bool,
-    custom_context: bool,
+    needs_route_metadata: bool,
 ) -> bool {
-    (!official_only || custom_context) && catalog_available
+    (!official_only || needs_route_metadata) && catalog_available
 }
 
 fn router_subagent_runtime_config(
@@ -776,6 +817,7 @@ async fn prepare_startup_model_catalog(
     let runtime_native_web_search_models = config.runtime_native_web_search_model_aliases();
     let runtime_image_detail_original_models = config.runtime_image_detail_original_model_aliases();
     let runtime_model_reasoning_efforts = config.runtime_model_reasoning_efforts();
+    let mut runtime_speed_tiers = config.runtime_model_speed_tiers();
     let runtime_model_contexts = config.runtime_model_contexts();
     let runtime_plugin_model_contexts = config.runtime_plugin_model_contexts();
     let runtime_display_names = config.runtime_catalog_display_names();
@@ -838,6 +880,7 @@ async fn prepare_startup_model_catalog(
                     contexts: &runtime_model_contexts,
                     reasoning_efforts: &runtime_model_reasoning_efforts,
                     display_names: &runtime_display_names,
+                    speed_tiers: Some(&runtime_speed_tiers),
                 },
                 &catalog_codex_app_path,
             );
@@ -851,6 +894,11 @@ async fn prepare_startup_model_catalog(
                 )
                 .and_then(|available| {
                     if available {
+                        model_catalog::resolve_native_speed_declarations(
+                            &catalog_home,
+                            &model_catalog::CatalogContext::new(&catalog_codex_app_path),
+                            &mut runtime_speed_tiers,
+                        );
                         model_catalog::apply_catalog_overrides(
                             &catalog_home,
                             model_catalog::CatalogOverrides {
@@ -858,6 +906,7 @@ async fn prepare_startup_model_catalog(
                                 contexts: &runtime_model_contexts,
                                 reasoning_efforts: &runtime_model_reasoning_efforts,
                                 display_names: &runtime_display_names,
+                                speed_tiers: Some(&runtime_speed_tiers),
                             },
                         )?;
                     }
@@ -947,8 +996,7 @@ async fn prepare_startup_model_catalog(
             false
         }
     };
-    // Official-only launches inherit Codex metadata unless the user explicitly
-    // configured a budget, in which case the generated catalog must be used.
+    // Codex 根据启动目录决定请求能携带哪些速度档位，单官方账号也需要自己的声明。
     if custom_context && !catalog_available_for_runtime {
         return Err(model_catalog::ContextBudgetCatalogError(anyhow::anyhow!(
             model_catalog::CUSTOM_CONTEXT_CATALOG_UNAVAILABLE
@@ -961,7 +1009,11 @@ async fn prepare_startup_model_catalog(
     let use_official_catalog = should_install_codey_model_catalog(
         use_builtin_official_catalog,
         catalog_available_for_runtime,
-        custom_context,
+        custom_context
+            || config.needs_route_speed_catalog()
+            || (use_builtin_official_catalog
+                && catalog_available_for_runtime
+                && model_catalog::catalog_has_official_context_default(home)),
     );
     let model_state = match selection_result {
         Ok(state) => state,
@@ -1004,6 +1056,7 @@ async fn prepare_codex_startup_state(
         crate::codex_config::runtime_required_catalog_models(config, home, use_official_catalog);
     let remote_compaction_models = config.runtime_remote_compaction_model_aliases();
     let fast_context_tools = config.fast_context_tools;
+    let olem = config.olem;
     let scope_guard = config.scope_guard;
     let mut runtime_subagent_config = config.clone();
     runtime_subagent_config.active_profile_id = current_profile.id.clone();
@@ -1018,7 +1071,7 @@ async fn prepare_codex_startup_state(
     let subagent_reasoning_effort = runtime_subagent_config.subagent_reasoning_effort.clone();
     let subagent_roles = runtime_roles_config.subagent_roles.clone();
     let runtime_config = tokio::task::spawn_blocking(move || {
-        apply_runtime_router_config(
+        let mut applied = apply_runtime_router_config(
             &runtime_config_home,
             RuntimeRouterConfigOptions {
                 local_router: Some(&runtime_local_router),
@@ -1028,6 +1081,7 @@ async fn prepare_codex_startup_state(
                 required_catalog_models: &required_catalog_models,
                 default_model: runtime_default_model.as_deref(),
                 fast_context_tools,
+                olem,
                 subagent_optimization,
                 subagent_model: &subagent_model,
                 subagent_reasoning_effort: &subagent_reasoning_effort,
@@ -1035,7 +1089,9 @@ async fn prepare_codex_startup_state(
                 scope_guard,
                 stream_max_retries,
             },
-        )
+        )?;
+        let live_catalog = LiveCatalog::start(&mut applied, use_official_catalog)?;
+        Ok::<_, anyhow::Error>((applied, live_catalog))
     })
     .await
     .map_err(|error| {
@@ -1054,7 +1110,7 @@ async fn prepare_codex_startup_state(
         );
         error
     })?;
-    let applied = runtime_config.map_err(|error| {
+    let (applied, live_catalog) = runtime_config.map_err(|error| {
         error_log::record_failure(
             "patch_failed",
             "apply_runtime_router_config",
@@ -1069,7 +1125,9 @@ async fn prepare_codex_startup_state(
         error
     })?;
     runtime_subagent_config.fast_context_tools = applied.fast_context_tools_active;
+    runtime_subagent_config.olem_active_this_launch = applied.olem_active;
     Ok(PreparedProviderState {
+        live_catalog: Some(Arc::new(live_catalog)),
         runtime_config: runtime_subagent_config,
         runtime_config_overrides: with_default_reasoning_effort(
             applied.runtime_config_overrides,
@@ -1985,6 +2043,7 @@ async fn prepare_native_runtime_state(
 ) -> Result<PreparedProviderState> {
     let runtime_config_home = home.to_path_buf();
     let fast_context_tools = config.fast_context_tools;
+    let olem = config.olem;
     let subagent_optimization = config.subagent_optimization;
     let scope_guard = config.scope_guard;
     let stream_max_retries = config.stream_max_retries;
@@ -2001,9 +2060,10 @@ async fn prepare_native_runtime_state(
                 remote_compaction_models: None,
                 use_official_catalog: false,
                 model_contexts: None,
-                required_catalog_models: &[],
+                required_catalog_models: &Default::default(),
                 default_model: None,
                 fast_context_tools,
+                olem,
                 subagent_optimization,
                 subagent_model: &native_subagent_config.subagent_model,
                 subagent_reasoning_effort: &native_subagent_config.subagent_reasoning_effort,
@@ -2019,8 +2079,10 @@ async fn prepare_native_runtime_state(
     })??;
     let mut runtime_config = config.clone();
     runtime_config.fast_context_tools = applied.fast_context_tools_active;
+    runtime_config.olem_active_this_launch = applied.olem_active;
     Ok(PreparedProviderState {
         runtime_config,
+        live_catalog: None,
         runtime_config_overrides: applied.runtime_config_overrides,
     })
 }
@@ -2096,7 +2158,7 @@ async fn spawn_and_inject_runtime(
     injection_scripts: &cdp::PreparedInjectionScripts,
     mut storage: StartupStorageState,
     patch: &StartupPatchState,
-    runtime_config_overrides: &[String],
+    provider: &PreparedProviderState,
 ) -> Result<SpawnedRenderer> {
     let spawn_inject_started = Instant::now();
     let launch_proxy =
@@ -2107,7 +2169,12 @@ async fn spawn_and_inject_runtime(
     // 资产补丁服务先于 Codex 拉起：端点一出现就挂上页面，Fetch 拦截赶在主窗口
     // 首次导航之前落位。调试端口在 Chromium 主进程就绪后先于 CLI 包装器握手
     // 可用，与其并行预取页面目标；spawn 失败时直接放弃即可。
-    crate::renderer_asset_patch::start_service(patch.debug_port, config.slim_codex_pet);
+    crate::renderer_asset_patch::start_service(
+        patch.debug_port,
+        config.slim_codex_pet,
+        &storage.app_dir,
+    )
+    .await;
     let target_prefetch = cdp::spawn_injectable_target_prefetch(patch.debug_port);
     let mut spawned = match spawn_codex(
         &mut storage.app_dir,
@@ -2116,12 +2183,16 @@ async fn spawn_and_inject_runtime(
         config.subagent_optimization,
         config.misc_model_catalog_id(),
         CodexLaunchOptions {
+            catalog_pointer: provider
+                .live_catalog
+                .as_ref()
+                .map(|catalog| catalog.pointer_path()),
             #[cfg(windows)]
             local_router_enabled: config.local_router_enabled,
             gpu_launch_mode: config.gpu_launch_mode,
             launch_proxy: launch_proxy.as_ref(),
         },
-        runtime_config_overrides,
+        &provider.runtime_config_overrides,
     )
     .await
     {
@@ -2326,6 +2397,22 @@ impl CodeyRuntime {
         self.local_router.as_ref().map(LocalRouter::endpoint)
     }
 
+    pub(crate) fn network_recovery_route(
+        &self,
+        thread_id: &str,
+        model: &str,
+    ) -> Result<Arc<local_router::RouteTarget>> {
+        let router = self.local_router.as_ref().context("本地路由尚未启动")?;
+        let bound = router.bindings.lock().unwrap().route_for_keys(&[
+            format!("thread-id:{thread_id}"),
+            format!("session-id:{thread_id}"),
+        ]);
+        let snapshot = Arc::clone(&router.snapshot.read().unwrap());
+        Ok(snapshot
+            .target_for_request(model, None, bound.as_deref())?
+            .route)
+    }
+
     /// 页面状态条按当前可见会话 id 查询的实时统计；本地路由未启动时返回 None。
     pub(crate) fn conversation_stats_registry(
         &self,
@@ -2347,6 +2434,7 @@ impl CodeyRuntime {
             && config.subagent_optimization
             && self.applied_config.local_router_enabled == config.local_router_enabled
             && self.applied_config.fast_context_tools == config.fast_context_tools
+            && self.applied_config.olem == config.olem
             && self.applied_config.active_profile() == config.active_profile()
     }
 
@@ -2401,7 +2489,7 @@ impl CodeyRuntime {
         trace_log_write_protection_active: &AtomicBool,
         trace_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
         crashpad_pending_stats: CrashpadPendingStatsHandle,
-        account_usage_cache: Arc<tokio::sync::Mutex<crate::account_usage::AccountUsageCaches>>,
+        account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
     ) -> Result<(Self, oneshot::Receiver<CodexExit>)> {
         let mut stage_timings = StartupStageTimings::default();
         if !crate::codex_config::runtime_router_platform_supported() {
@@ -2464,10 +2552,7 @@ impl CodeyRuntime {
             } else {
                 prepare_native_runtime_state(home, config).await
             };
-        let PreparedProviderState {
-            runtime_config,
-            runtime_config_overrides,
-        } = match prepared_provider_state {
+        let provider = match prepared_provider_state {
             Ok(state) => state,
             Err(error) => {
                 stop_local_router_after_failed_start(local_router.as_ref()).await;
@@ -2508,7 +2593,7 @@ impl CodeyRuntime {
             &injection_scripts,
             storage,
             &patch,
-            &runtime_config_overrides,
+            &provider,
         )
         .await
         {
@@ -2526,6 +2611,11 @@ impl CodeyRuntime {
         };
         stage_timings.mark("spawnAndInjectMs");
         stage_timings.report();
+        let PreparedProviderState {
+            live_catalog,
+            runtime_config,
+            runtime_config_overrides,
+        } = provider;
         let process_id = spawned.process_id;
         let RuntimeWatchers {
             injection_statuses,
@@ -2553,6 +2643,7 @@ impl CodeyRuntime {
                 codex_app_path: app_dir,
                 maintenance,
                 applied_model_config: RwLock::new(AppliedModelConfig::new(runtime_config.clone())),
+                live_catalog,
                 applied_subagent_config: RwLock::new(Arc::new(RuntimeSubagentConfig::from_config(
                     &runtime_config,
                 ))),

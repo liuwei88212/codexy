@@ -236,6 +236,10 @@ impl SteeringState {
         self.event("response.steer.accepted", acknowledgement)
     }
 
+    pub(crate) fn observe_sequence(&mut self, sequence: u64) {
+        self.sequence = self.sequence.max(sequence);
+    }
+
     pub(crate) fn observe(&mut self, event: &Value) {
         if event["type"] == "response.created" || event["type"] == "response.completed" {
             // 上游已开始处理续接；此后的响应失败由普通响应终态表达。

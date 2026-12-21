@@ -83,6 +83,8 @@ impl RouteRequestLogProducer {
             upstream_attempts: Vec::new(),
             attempts_omitted: 0,
             active_attempt_started: None,
+            active_upload: None,
+            history_expanded: false,
             requested_service_tier: None,
             service_tier: None,
             request_body: None,
@@ -335,6 +337,8 @@ struct PendingEntry {
     upstream_attempts: Vec<UpstreamAttemptLog>,
     attempts_omitted: u32,
     active_attempt_started: Option<Instant>,
+    active_upload: Option<Arc<UploadProgress>>,
+    history_expanded: bool,
     requested_service_tier: Option<String>,
     service_tier: Option<String>,
     request_body: Option<RequestBodySummary>,
@@ -429,8 +433,44 @@ impl RouteRequestLogProbe {
                 status_code: None,
                 outcome: AttemptOutcome::Pending,
                 phase: AttemptPhase::Send,
+                upload: None,
             });
             entry.active_attempt_started = Some(Instant::now());
+        });
+    }
+
+    pub(crate) fn mark_history_expanded(&self) {
+        if self.records_diagnostics() {
+            self.shield(|| lock_unpoisoned(&self.shared.entry).history_expanded = true);
+        }
+    }
+
+    pub(crate) fn track_upload(
+        &self,
+        original: usize,
+        encoded: usize,
+        zstd: bool,
+        progress: Arc<UploadProgress>,
+    ) {
+        if !self.records_diagnostics() {
+            return;
+        }
+        self.shield(|| {
+            let mut entry = lock_unpoisoned(&self.shared.entry);
+            let history_expanded = entry.history_expanded;
+            if entry.active_attempt_started.is_some()
+                && let Some(attempt) = entry.upstream_attempts.last_mut()
+            {
+                attempt.upload = Some(UploadSummary {
+                    original_bytes: original as u64,
+                    encoded_bytes: encoded as u64,
+                    submitted_bytes: 0,
+                    connect_retries: 0,
+                    history_expanded,
+                    zstd,
+                });
+                entry.active_upload = Some(progress);
+            }
         });
     }
 
@@ -490,12 +530,6 @@ impl RouteRequestLogProbe {
     pub(crate) fn set_requested_service_tier(&self, tier: Option<&str>) {
         self.shield(|| {
             lock_unpoisoned(&self.shared.entry).requested_service_tier = tier.map(bounded_string);
-        });
-    }
-
-    pub(crate) fn observe_service_tier(&self, tier: &str) {
-        self.shield(|| {
-            lock_unpoisoned(&self.shared.entry).service_tier = Some(bounded_string(tier));
         });
     }
 
@@ -859,10 +893,6 @@ impl RouteRequestLogProbe {
         self.shield(|| {
             let mut entry = lock_unpoisoned(&self.shared.entry);
             entry.status_code = Some(status_code);
-            merge_usage(&mut entry.token_usage, value);
-            if entry.token_usage.reported() {
-                entry.usage_unavailable_reason = None;
-            }
             observe_terminal_value(&mut entry, value);
             if entry.status.is_none() {
                 entry.status = Some(if status_code < 400 {
@@ -874,6 +904,24 @@ impl RouteRequestLogProbe {
         });
     }
 
+    pub(crate) fn tracks_live_output(&self) -> bool {
+        self.shared.session_request.is_some() && !self.shared.finished.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn observe_delta_event(&self, event_type: &str, delta: Option<&str>) {
+        if !self.tracks_live_output() {
+            return;
+        }
+        self.shield(|| {
+            let quarters = if is_output_delta_event(event_type) {
+                delta.map(estimated_token_quarters).unwrap_or(0)
+            } else {
+                0
+            };
+            self.observe_live_output(quarters, None, Instant::now());
+        });
+    }
+
     pub(crate) fn observe_event(&self, event: &Value) {
         self.observe_event_at(event, Instant::now());
     }
@@ -881,24 +929,27 @@ impl RouteRequestLogProbe {
     pub(crate) fn observe_event_at(&self, event: &Value, observed_at: Instant) {
         self.shield(|| {
             let event_type = event.get("type").and_then(Value::as_str);
-            if self.shared.session_request.is_some()
-                && !self.shared.finished.load(Ordering::Acquire)
-            {
+            let usage = usage_value(event);
+            if self.tracks_live_output() {
                 let quarters = event_type
                     .filter(|kind| is_output_delta_event(kind))
                     .and_then(|_| event.get("delta").and_then(Value::as_str))
                     .map(estimated_token_quarters)
                     .unwrap_or(0);
-                let reported_output = usage_value(event).and_then(|usage| {
-                    first_u64(
-                        usage,
-                        &["/output_tokens", "/completion_tokens", "/outputTokens"],
-                    )
+                let reported_output = usage.and_then(|usage| {
+                    usage
+                        .get("output_tokens")
+                        .or_else(|| usage.get("completion_tokens"))
+                        .or_else(|| usage.get("outputTokens"))
+                        .and_then(Value::as_u64)
                 });
                 self.observe_live_output(quarters, reported_output, observed_at);
             }
-            let contains_usage = usage_value(event).is_some();
-            if !contains_usage
+            if usage.is_none()
+                && event.get("status").is_none()
+                && event.get("error").is_none()
+                && event.pointer("/response/status").is_none()
+                && event.pointer("/response/error").is_none()
                 && response_service_tier(event).is_none()
                 && upstream_response_model(event).is_none()
                 && !matches!(
@@ -911,10 +962,6 @@ impl RouteRequestLogProbe {
                 return;
             }
             let mut entry = lock_unpoisoned(&self.shared.entry);
-            merge_usage(&mut entry.token_usage, event);
-            if entry.token_usage.reported() {
-                entry.usage_unavailable_reason = None;
-            }
             observe_terminal_value(&mut entry, event);
         });
     }
@@ -968,22 +1015,11 @@ impl RouteRequestLogProbe {
         );
     }
 
-    /// Applies the small terminal metadata projection produced by the raw
-    /// HTTP/SSE observer without materializing the full upstream response.
-    pub(crate) fn observe_terminal_projection(
-        &self,
-        event_type: Option<&str>,
-        response_status: Option<&str>,
-        error_code: Option<&str>,
-    ) {
+    pub(crate) fn discard_projected_usage(&self, reason: &str) {
         self.shield(|| {
             let mut entry = lock_unpoisoned(&self.shared.entry);
-            apply_terminal_status(&mut entry, event_type.or(response_status));
-            if entry.error_code.is_none() {
-                entry.error_code = error_code
-                    .map(bounded_string)
-                    .filter(|error_code| !error_code.is_empty());
-            }
+            entry.token_usage = RequestTokenUsage::default();
+            entry.usage_unavailable_reason = Some(bounded_string(reason));
         });
     }
 
@@ -1551,8 +1587,13 @@ fn response_service_tier(value: &Value) -> Option<&str> {
 /// Chat Completions 放在根级，Anthropic Messages 放在 message 对象里。
 pub(crate) fn upstream_response_model(value: &Value) -> Option<&str> {
     value
-        .pointer("/response/model")
-        .or_else(|| value.pointer("/message/model"))
+        .get("response")
+        .and_then(|response| response.get("model"))
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(|message| message.get("model"))
+        })
         .or_else(|| value.get("model"))
         .and_then(Value::as_str)
 }
@@ -1568,6 +1609,12 @@ pub(crate) fn observe_upstream_response_model(probe: Option<&RouteRequestLogProb
 }
 
 fn observe_terminal_value(entry: &mut PendingEntry, value: &Value) {
+    if let Err(reason) = merge_usage(&mut entry.token_usage, value) {
+        entry.token_usage = RequestTokenUsage::default();
+        entry.usage_unavailable_reason = Some(reason.to_owned());
+    } else if entry.token_usage.reported() {
+        entry.usage_unavailable_reason = None;
+    }
     if let Some(tier) = response_service_tier(value) {
         entry.service_tier = Some(bounded_string(tier));
     }
@@ -1584,7 +1631,15 @@ fn observe_terminal_value(entry: &mut PendingEntry, value: &Value) {
         .pointer("/response/status")
         .or_else(|| value.get("status"))
         .and_then(Value::as_str);
-    apply_terminal_status(entry, event_type.or(response_status));
+    apply_terminal_status(
+        entry,
+        match event_type {
+            Some("response.completed" | "response.failed" | "response.incomplete" | "error") => {
+                event_type
+            }
+            _ => response_status.or(event_type),
+        },
+    );
     if entry.error_code.is_none() {
         entry.error_code = first_string(
             value,
@@ -1605,6 +1660,12 @@ fn finish_attempt(entry: &mut PendingEntry, outcome: AttemptOutcome, phase: Opti
         return;
     };
     if let Some(attempt) = entry.upstream_attempts.last_mut() {
+        if let Some(progress) = entry.active_upload.take()
+            && let Some(upload) = attempt.upload.as_mut()
+        {
+            upload.submitted_bytes = progress.bytes();
+            upload.connect_retries = progress.retries();
+        }
         attempt.duration_ms = Some(elapsed_millis(started));
         let terminal = attempt.outcome;
         attempt.outcome =
@@ -1667,67 +1728,81 @@ fn apply_terminal_status(entry: &mut PendingEntry, terminal: Option<&str>) {
     }
 }
 
-fn merge_usage(target: &mut RequestTokenUsage, value: &Value) {
-    let Some(usage) = usage_value(value) else {
-        return;
+fn merge_usage(target: &mut RequestTokenUsage, value: &Value) -> Result<(), &'static str> {
+    let Some(usage) = usage_value(value).filter(|v| !v.is_null()) else {
+        return Ok(());
     };
-    target.input_tokens = first_u64(usage, &["/input_tokens", "/prompt_tokens", "/inputTokens"])
-        .or(target.input_tokens);
-    target.output_tokens = first_u64(
-        usage,
-        &["/output_tokens", "/completion_tokens", "/outputTokens"],
-    )
-    .or(target.output_tokens);
-    target.cached_input_tokens = first_u64(
-        usage,
-        &[
-            "/input_tokens_details/cached_tokens",
-            "/prompt_tokens_details/cached_tokens",
-            "/cache_read_input_tokens",
-            "/cache_read_tokens",
-            "/cached_input_tokens",
-        ],
-    )
+    if !super::valid_usage(usage) {
+        return Err("invalid_token_usage");
+    }
+    // 写入 SQLite 前校验外部计数，避免截断成 i64::MAX 或沿用旧帧的数值。
+    let count = |pointers: &[&str]| {
+        pointers
+            .iter()
+            .filter_map(|path| usage.pointer(path))
+            .find(|v| !v.is_null())
+            .map(|v| {
+                v.as_i64()
+                    .filter(|n| *n >= 0)
+                    .map(|n| n as u64)
+                    .ok_or("invalid_token_usage")
+            })
+            .transpose()
+    };
+    let previous = (target.input_tokens, target.output_tokens);
+    target.input_tokens =
+        count(&["/input_tokens", "/prompt_tokens", "/inputTokens"])?.or(target.input_tokens);
+    target.output_tokens =
+        count(&["/output_tokens", "/completion_tokens", "/outputTokens"])?.or(target.output_tokens);
+    target.cached_input_tokens = count(&[
+        "/input_tokens_details/cached_tokens",
+        "/prompt_tokens_details/cached_tokens",
+        "/cache_read_input_tokens",
+        "/cache_read_tokens",
+        "/cached_input_tokens",
+    ])?
     .or(target.cached_input_tokens);
-    target.cache_creation_input_tokens = first_u64(
-        usage,
-        &[
-            "/input_tokens_details/cache_write_tokens",
-            "/prompt_tokens_details/cache_write_tokens",
-            "/cache_creation_input_tokens",
-            "/cache_creation_tokens",
-            "/cache_write_input_tokens",
-        ],
-    )
+    target.cache_creation_input_tokens = count(&[
+        "/input_tokens_details/cache_write_tokens",
+        "/prompt_tokens_details/cache_write_tokens",
+        "/cache_creation_input_tokens",
+        "/cache_creation_tokens",
+        "/cache_write_input_tokens",
+    ])?
     .or(target.cache_creation_input_tokens);
-    target.reasoning_output_tokens = first_u64(
-        usage,
-        &[
-            "/output_tokens_details/reasoning_tokens",
-            "/completion_tokens_details/reasoning_tokens",
-            "/reasoning_tokens",
-        ],
-    )
+    target.reasoning_output_tokens = count(&[
+        "/output_tokens_details/reasoning_tokens",
+        "/completion_tokens_details/reasoning_tokens",
+        "/reasoning_tokens",
+    ])?
     .or(target.reasoning_output_tokens);
-    target.total_tokens = first_u64(usage, &["/total_tokens", "/totalTokens"])
-        .or_else(|| match (target.input_tokens, target.output_tokens) {
-            (Some(input), Some(output)) => Some(input.saturating_add(output)),
+    if let Some(total) = count(&["/total_tokens", "/totalTokens"])? {
+        target.total_tokens = Some(total);
+    } else if previous != (target.input_tokens, target.output_tokens) {
+        target.total_tokens = match (target.input_tokens, target.output_tokens) {
+            (Some(input), Some(output)) => {
+                let total = input + output;
+                if total > i64::MAX as u64 {
+                    return Err("invalid_token_usage");
+                }
+                Some(total)
+            }
             _ => None,
-        })
-        .or(target.total_tokens);
+        };
+    }
+    Ok(())
 }
 
 fn usage_value(value: &Value) -> Option<&Value> {
     value
-        .pointer("/response/usage")
+        .get("response")
+        .and_then(|response| response.get("usage"))
         .or_else(|| value.get("usage"))
-        .or_else(|| value.pointer("/message/usage"))
-}
-
-fn first_u64(value: &Value, pointers: &[&str]) -> Option<u64> {
-    pointers
-        .iter()
-        .find_map(|pointer| value.pointer(pointer).and_then(Value::as_u64))
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(|message| message.get("usage"))
+        })
 }
 
 fn first_string<'a>(value: &'a Value, pointers: &[&str]) -> Option<&'a str> {

@@ -4,9 +4,10 @@ import { Spinner } from "@heroui/react";
 import { Button } from "./components/ui";
 import { invoke } from "./api";
 import { withTimeout } from "./appUtils";
-import { formatUsageNumber, observeUsageRequest, usageCoverage, usageQuery, usageSlices, type LogAnalytics, type UsageLoadState } from "./usageAnalysis";
+import { formatUsageNumber, observeUsageRequest, usageCoverage, usageQuery, type LogAnalytics, type UsageLoadState } from "./usageAnalysis";
 import styles from "./styles.usage-analysis.css?inline";
 import { UsageHeatmap } from "./UsageHeatmap";
+import { UsageModelBreakdown } from "./UsageModelBreakdown";
 import { UsageTimeline } from "./UsageTimeline";
 import { UsageDateFilter, usageDatesLabel, usageDatesQuery, usagePresetDates, type UsageDates } from "./UsageDateFilter";
 
@@ -35,11 +36,9 @@ export function UsageAnalysisPanel() {
   const health = stats?.recordingHealth;
   const dropped = health ? health.droppedFull + health.droppedClosed + health.writeDropped : 0;
   const partial = health && (health.sampleRatePerMillion < 1_000_000 || health.sampledOut > 0 || dropped > 0 || health.writeFailures > 0 || health.observerPanics > 0 || health.writerPanics > 0 || health.shutdownTimeouts > 0);
-  const slices = stats?.queryable ? usageSlices(stats) : [];
   const totalTokens = stats?.totalTokensSum;
   // 各字段独立汇总，仅用同一刻度比较输入、输出，不推算总量或缓存占比。
   const tokenComparisonMax = Math.max(stats?.inputTokensSum ?? 0, stats?.outputTokensSum ?? 0);
-  const percent = (tokens: number | null) => tokens != null && totalTokens != null && totalTokens > 0 ? tokens / totalTokens * 100 : null;
 
   return <section className="usage-analysis" aria-labelledby="usage-analysis-title">
     <style>{styles}</style>
@@ -88,19 +87,7 @@ export function UsageAnalysisPanel() {
                 <details className="usage-trend-details"><summary>查看趋势明细</summary><div className="usage-table-scroll"><table><thead><tr><th>分桶起点（UTC）</th><th>请求数</th><th>Token</th></tr></thead><tbody>{stats.trend.map((bucket) => <tr key={bucket.timestampUnixMs}><td>{utc(bucket.timestampUnixMs)}</td><td>{formatUsageNumber(bucket.total)}</td><td>{formatUsageNumber(bucket.totalTokensSum)}</td></tr>)}</tbody></table></div></details>
               </> : <p className="usage-scope">暂无趋势数据</p>}
             </section>
-            <section className="usage-card usage-model-card" aria-labelledby="usage-distribution-title">
-              <div className="usage-card-heading"><div><h2 id="usage-distribution-title">模型用量占比</h2><p>按已知 Token 从高到低排列，展示前 12 项</p></div></div>
-              <table className="usage-model-table" aria-labelledby="usage-distribution-title">
-                <thead><tr><th scope="col">模型</th><th scope="col">请求数</th><th scope="col">Token</th><th scope="col">占比</th></tr></thead>
-                <tbody>{slices.map((slice, index) => <tr key={`${slice.other ? "other" : "group"}:${slice.key}`}>
-                  <th scope="row"><span className="usage-model-name"><span className="usage-rank" aria-hidden="true">{slice.other ? "·" : String(index + 1).padStart(2, "0")}</span><span>{slice.other ? "其他" : slice.key || "未知模型"}</span></span></th>
-                  <td><span className="usage-mobile-label">请求数</span>{formatUsageNumber(slice.requests)}</td>
-                  <td className="usage-model-tokens"><span className="usage-mobile-label">Token</span>{formatUsageNumber(slice.tokens)}</td>
-                  <td><span className="usage-mobile-label">占比</span><span className="usage-model-share"><span className="usage-share-track" aria-hidden="true"><span style={{ width: `${percent(slice.tokens) ?? 0}%` }} /></span><span>{percent(slice.tokens)?.toFixed(1) ?? "—"}{percent(slice.tokens) == null ? "" : "%"}</span></span></td>
-                </tr>)}</tbody>
-              </table>
-              {(stats.groups.length > 12 || stats.groupsTruncated) && <p className="usage-scope">其他包含前 12 项以外的所有分组{stats.groupsTruncated ? "，包括未单独返回的分组" : ""}。</p>}
-            </section>
+            <UsageModelBreakdown stats={stats} />
             </div>
           </>}
         </> : null}

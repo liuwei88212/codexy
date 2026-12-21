@@ -59,6 +59,7 @@ import type {
   ProviderStatus,
   Config,
   FastContextToolsStatus,
+  OlemStatus,
   ModelState,
   PluginMarketplaceStatus,
   Notice,
@@ -71,6 +72,11 @@ const extensionRequest: ExtensionTransport = request => invoke("codex_extensions
 const X = IconX;
 const FEEDBACK_GROUP_QR_BASE_URL =
   "https://pub-2d17a6a8bc22426a92e297a59f55ccc3.r2.dev/qr.png";
+const UNKNOWN_OLEM_STATUS: OlemStatus = {
+  available: false,
+  userConfigured: false,
+  detectionFailed: true,
+};
 const UNKNOWN_FAST_CONTEXT_TOOLS_STATUS: FastContextToolsStatus = {
   userConfigured: false,
   detectionFailed: true,
@@ -149,6 +155,7 @@ export function App({
   );
   const [fastContextToolsStatus, setFastContextToolsStatus] =
     useState<FastContextToolsStatus>(UNKNOWN_FAST_CONTEXT_TOOLS_STATUS);
+  const [olemStatus, setOlemStatus] = useState<OlemStatus>(UNKNOWN_OLEM_STATUS);
   const [usageAnalysisOpen, setUsageAnalysisOpen] = useState(false);
   const loadGenerationRef = useRef(0);
   const settingsScroll = useRef<HTMLDivElement>(null);
@@ -216,6 +223,7 @@ export function App({
       maintenance: status.maintenance,
       injectionScripts: status.injectionScripts,
       fastContextToolsActive: status.fastContextToolsActive,
+      olemActive: status.olemActive,
       subagentOptimizationActive: status.subagentOptimizationActive,
       notificationChannelsActive: status.notificationChannelsActive,
       activeNotificationChannelCount: status.activeNotificationChannelCount,
@@ -232,6 +240,7 @@ export function App({
       status.maintenance,
       status.injectionScripts,
       status.fastContextToolsActive,
+      status.olemActive,
       status.subagentOptimizationActive,
       status.notificationChannelsActive,
       status.activeNotificationChannelCount,
@@ -261,6 +270,8 @@ export function App({
     draftModelDefaultReasoningEfforts,
     updateDraftModelDefaultReasoningEffort,
     draftReasoningEfforts,
+    draftModelUltrafast,
+    updateDraftModelUltrafast,
     reasoningEffortAutoByModel,
     modelPickerReasoningCapabilities,
     updateDraftReasoningEffort,
@@ -349,6 +360,7 @@ export function App({
         officialAccountAvailable?: boolean;
         providerStatus?: ProviderStatus;
         fastContextToolsStatus?: FastContextToolsStatus;
+        olemStatus?: OlemStatus;
       }>("load_codey_config");
       window.clearTimeout(timer);
       if (!current()) return;
@@ -365,6 +377,7 @@ export function App({
       setFastContextToolsStatus(
         result.fastContextToolsStatus ?? UNKNOWN_FAST_CONTEXT_TOOLS_STATUS,
       );
+      setOlemStatus(result.olemStatus ?? UNKNOWN_OLEM_STATUS);
       if (result.modelState) setModelState(result.modelState);
       const [next] = await Promise.all([
         refreshStatusForLoad(),
@@ -456,11 +469,13 @@ export function App({
       subagentConfigRepairReasons?: string[];
       subagentConfigHotReloadError?: string;
       fastContextToolsStatus?: FastContextToolsStatus;
+      olemStatus?: OlemStatus;
     }>("save_codey_config", { config: next });
     if (!applyCommandResult(result, (incoming) => adoptSavedConfig(incoming, submittedDraft))) return result;
     setFastContextToolsStatus(
       result.fastContextToolsStatus ?? UNKNOWN_FAST_CONTEXT_TOOLS_STATUS,
     );
+    setOlemStatus(result.olemStatus ?? UNKNOWN_OLEM_STATUS);
     window.dispatchEvent(
       new CustomEvent("codey:config-changed", {
         detail: { config: result.config },
@@ -829,11 +844,22 @@ export function App({
         const warning = savedRoute.authMode === "officialAccount"
           ? `自动同步失败：${errorText(error)}。请重试以读取当前账号可用模型。`
           : `自动同步失败：${errorText(error)}。仍可手动录入当前线路支持的模型 ID。`;
+        const providerId = routeProviderId(savedRoute);
+        const savedTiers = savedConfig.upstreamSpeedTiersByProvider?.[providerId];
+        const syncedUltrafastModels = savedRoute.officialSiwc
+          ? []
+          : savedTiers
+            ? Object.entries(savedTiers).filter(([, tiers]) =>
+              tiers.additional_speed_tiers?.includes("ultrafast") ||
+              tiers.service_tiers?.some((tier) => tier.id === "ultrafast") ||
+              tiers.default_service_tier === "ultrafast").map(([model]) => model)
+            : savedRoute.id === savedConfig.activeProfileId ? modelState.syncedUltrafastModels : undefined;
+        const fallback = savedRoute.authMode === "officialAccount"
+          ? modelState
+          : thirdPartyRouteModelState(savedConfig, savedRoute, modelState);
         completeModelPickerLoad(
           session,
-          savedRoute.authMode === "officialAccount"
-            ? modelState
-            : thirdPartyRouteModelState(savedConfig, savedRoute, modelState),
+          { ...fallback, syncedUltrafastModels },
           warning,
           savedRoute.id,
           savedRoute.supportsAutoReview === true,
@@ -887,7 +913,7 @@ export function App({
         showAccountUsageInHeader,
         // undefined 表示保持现状（如只同步模型），空字符串表示清除代理。
         ...(upstreamProxy === undefined ? {} : { upstreamProxy }),
-        // 连接与并发设置写入同一账号记录，避免重复派生和热更新。
+        // 账号连接设置与线路选项一并保存，避免重复派生和热更新。
         ...(routeSettings
           ? {
               accountId: routeSettings.accountId,
@@ -1661,6 +1687,7 @@ export function App({
                 fastContextToolsStatus={fastContextToolsStatus}
                 isMacClient={status.clientPlatform === "macos"}
                 isWindowsClient={status.clientPlatform === "windows"}
+                olemStatus={olemStatus}
                 cleanupBusy={busy === "clear-diagnostic-storage"}
                 onAnalyzeDiagnosticStorage={handleAnalyzeDiagnosticStorage}
                 popupContainer={popupContainer}
@@ -1754,6 +1781,8 @@ export function App({
         draftModelDefaultReasoningEfforts={draftModelDefaultReasoningEfforts}
         onUpdateDraftModelDefaultReasoningEffort={updateDraftModelDefaultReasoningEffort}
         draftReasoningEfforts={draftReasoningEfforts}
+        draftModelUltrafast={draftModelUltrafast}
+        onUpdateDraftModelUltrafast={updateDraftModelUltrafast}
         reasoningEffortAutoByModel={reasoningEffortAutoByModel}
         onUpdateDraftModelContext={updateDraftModelContext}
         onUpdateDraftReasoningEffort={updateDraftReasoningEffort}

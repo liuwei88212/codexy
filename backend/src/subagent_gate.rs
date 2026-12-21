@@ -222,13 +222,17 @@ pub(crate) fn hook_commands() -> Result<HookCommands> {
 
 pub(crate) fn hook_commands_for(argument: &str) -> Result<HookCommands> {
     let executable = std::env::current_exe().context("定位 Codey 子代理门禁程序失败")?;
-    Ok(HookCommands {
-        command: format!("{} {argument}", quote_posix(&executable)),
+    Ok(hook_commands_for_executable(&executable, argument))
+}
+
+pub(crate) fn hook_commands_for_executable(executable: &Path, argument: &str) -> HookCommands {
+    HookCommands {
+        command: format!("{} {argument}", quote_posix(executable)),
         command_windows: format!(
             "{} {argument}",
-            powershell_executable_invocation(&executable)
+            powershell_executable_invocation(executable)
         ),
-    })
+    }
 }
 
 pub(crate) fn hook_trust_hash(
@@ -1077,7 +1081,7 @@ fn pre_tool_use_output(
     if input
         .tool_name
         .as_deref()
-        .is_some_and(is_root_read_only_tool)
+        .is_some_and(|name| is_root_read_only_tool(name, input.tool_input.as_ref()))
         && trusted_root_turn_matches(input, state_root, runtime_id, now_ms)?
     {
         return Ok(json!({}));
@@ -1086,10 +1090,13 @@ fn pre_tool_use_output(
     Ok(pre_tool_denial(active, protocol_issue.as_deref()))
 }
 
-fn is_root_read_only_tool(tool_name: &str) -> bool {
+fn is_root_read_only_tool(tool_name: &str, input: Option<&Value>) -> bool {
     matches!(
         normalized_collaboration_tool(tool_name).as_str(),
         "read_file" | "inspect_local_file" | "grep" | "glob" | "view_image"
+    ) || matches!(
+        crate::olem_mcp::hook_access(tool_name, input),
+        Some((crate::subagent::rules::ToolClass::Read, false))
     )
 }
 

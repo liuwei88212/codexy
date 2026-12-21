@@ -148,7 +148,7 @@ impl SharedClient {
                 &json!({
                     "clientInfo": {
                         "name": "codey",
-                        "version": env!("CARGO_PKG_VERSION"),
+                        "version": env!("CODEY_APP_VERSION"),
                     },
                     "capabilities": {},
                 }),

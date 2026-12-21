@@ -59,7 +59,12 @@ impl PreparedProtocolRequest {
             ),
         })?;
         let mut prepared = match converted {
-            Some(converted) => {
+            Some(mut converted) => {
+                // 仅恢复当前请求已选、且本线路声明或手动启用的档位。
+                // ID-only 线路的兼容 Fast 不代表上游接受 service_tier。
+                if let Some(tier) = selected_adapted_service_tier(&body, route) {
+                    converted.body["service_tier"] = Value::String(tier.to_string());
+                }
                 drop(body);
                 Self {
                     body: converted.body,
@@ -89,6 +94,29 @@ impl PreparedProtocolRequest {
         }
         Ok(prepared)
     }
+}
+
+fn selected_adapted_service_tier<'a>(body: &'a Value, route: &RouteTarget) -> Option<&'a str> {
+    let tier = body.get("service_tier")?.as_str()?;
+    let key = model_id::key(body.get("model")?.as_str()?);
+    if tier == "ultrafast"
+        && let Some(enabled) = route.model_ultrafast.get(&key)
+    {
+        return enabled.then_some(tier);
+    }
+    let declared = route.model_speed_tiers.get(&key)?;
+    // Codex 的 Fast 选择在请求里是 priority，目录中的速度 ID 则是 fast。
+    let speed = if tier == "priority" { "fast" } else { tier };
+    (declared
+        .service_tiers
+        .iter()
+        .any(|entry| entry["id"] == tier)
+        || declared
+            .additional_speed_tiers
+            .iter()
+            .any(|id| id == tier || id == speed)
+        || declared.default_service_tier.as_deref() == Some(tier))
+    .then_some(tier)
 }
 
 pub(super) struct RequestEncoding<'a> {

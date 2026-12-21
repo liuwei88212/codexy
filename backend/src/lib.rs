@@ -32,6 +32,7 @@ mod model_list;
 mod native_update_ui;
 mod notifications;
 mod official_accounts;
+mod olem_mcp;
 mod pending_approval;
 mod pet_slim_patch;
 mod plugin_log_terminal;
@@ -41,7 +42,9 @@ mod process_cleanup;
 mod process_tree;
 mod prompt_optimization;
 mod provider_models;
+mod release_version;
 mod renderer_asset_patch;
+mod renderer_asset_scan;
 mod route_request_log;
 mod scope_guard;
 mod session_index_cleanup;
@@ -223,6 +226,10 @@ pub fn record_process_failure_with_recoverability(
 
 pub fn run_subagent_gate_hook_if_requested() -> Result<bool> {
     subagent_gate::run_hook_if_requested()
+}
+
+pub fn run_olem_mcp_if_requested() -> Result<bool> {
+    olem_mcp::run_if_requested()
 }
 
 pub fn run_fastctx_route_hook_if_requested() -> Result<bool> {

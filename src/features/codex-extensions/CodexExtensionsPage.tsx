@@ -22,6 +22,7 @@ import { ExtensionEditor } from "./ExtensionEditor";
 import { ExtensionScope, ExtensionFilters } from "./ExtensionToolbar";
 import { ExtensionError } from "./ExtensionError";
 import { ExtensionList } from "./ExtensionList";
+import { ExtensionWarnings } from "./ExtensionWarnings";
 import {
   draftChanged,
   selectResources,
@@ -29,6 +30,7 @@ import {
   canToggle,
   batchTargets,
   editorError,
+  getScopedWarnings,
 } from "./state";
 import type {
   Confirmation,
@@ -384,6 +386,7 @@ function CodexExtensionsPageComponent({
     () => selectResources(entries, deferredQuery, filter, source, sort),
     [inventory, kind, deferredQuery, filter, source, sort],
   );
+  if (!active) return null;
   const currentPage = pageResources(filtered, page);
   const clearFilters = () => {
     setQuery("");
@@ -392,6 +395,15 @@ function CodexExtensionsPageComponent({
   };
   const enableTargets = batchTargets(entries, selected, true);
   const disableTargets = batchTargets(entries, selected, false);
+  const pageToggleIds = currentPage.entries.filter(canToggle).map((entry) => entry.id);
+  const selectedIdSet = selected.length > 0 ? new Set(selected) : null;
+  const anyPageSelected =
+    selectedIdSet !== null &&
+    pageToggleIds.some((id) => selectedIdSet.has(id));
+  const canSelectMoreOnPage =
+    selected.length < 100 &&
+    pageToggleIds.some((id) => !selectedIdSet?.has(id));
+  const deselectPage = anyPageSelected && !canSelectMoreOnPage;
   const batch = (enabled: boolean) => {
     const ids = enabled ? enableTargets : disableTargets;
     if (!ids.length) return;
@@ -406,7 +418,6 @@ function CodexExtensionsPageComponent({
       },
     });
   };
-  if (!active) return null;
   return (
     <section
       className="secondary-section"
@@ -460,7 +471,7 @@ function CodexExtensionsPageComponent({
           </div>
         }
       />
-        <div className="space-y-3">
+      <div className="space-y-3.5">
         <ExtensionScope
           kind={kind}
           scope={scope}
@@ -491,90 +502,133 @@ function CodexExtensionsPageComponent({
             </Button>
           </div>
         )}
-        {inventory?.warnings.map((warning, index) => (
-          <p
-            key={index}
-            role="status"
-            className="m-0 break-words text-xs text-warning"
-          >
-            {warning}
-          </p>
-        ))}
-        <ExtensionFilters
-          kind={kind}
-          entries={entries}
-          query={query}
-          filter={filter}
-          source={source}
-          sort={sort}
-          trailing={inventory && (
-            <div className="ml-auto flex flex-wrap items-center gap-2 text-xs text-muted">
-              {filtered.length !== entries.length && (
-                <span className="tabular-nums">
-                  匹配 {filtered.length} / {entries.length} 项
-                </span>
-              )}
+
+        <ExtensionWarnings warnings={getScopedWarnings(inventory, kind)} />
+
+        {inventory && (
+          <ExtensionFilters
+            kind={kind}
+            entries={entries}
+            query={query}
+            filter={filter}
+            source={source}
+            sort={sort}
+            trailing={
+              <div className="ml-auto flex flex-wrap items-center gap-2 text-xs text-muted">
+                {loading && (
+                  <span
+                    role="status"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--codey-surface-sunken)] px-2.5 py-1 text-[11.5px] font-medium text-muted"
+                  >
+                    <IconRefresh
+                      size={12}
+                      className="motion-safe:animate-spin text-link"
+                      aria-hidden="true"
+                    />
+                    <span>正在刷新…</span>
+                  </span>
+                )}
+                {filtered.length !== entries.length && (
+                  <span className="tabular-nums">
+                    匹配 {filtered.length} / {entries.length} 项
+                  </span>
+                )}
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={unavailable || (!canSelectMoreOnPage && !deselectPage)}
+                  title={
+                    !unavailable && !deselectPage && !canSelectMoreOnPage && selected.length >= 100
+                      ? "最多同时选择 100 项"
+                      : undefined
+                  }
+                  onClick={() => {
+                    const pageToggleIdSet = new Set(pageToggleIds);
+                    setSelected((current) =>
+                      deselectPage
+                        ? current.filter((id) => !pageToggleIdSet.has(id))
+                        : Array.from(new Set([...current, ...pageToggleIds])).slice(0, 100),
+                    );
+                  }}
+                >
+                  {deselectPage ? "取消本页" : "选择本页"}
+                </Button>
+              </div>
+            }
+            onQuery={setQuery}
+            onFilter={setFilter}
+            onSource={setSource}
+            onSort={setSort}
+            onClear={clearFilters}
+          />
+        )}
+
+        {inventory && selected.length > 0 && (
+          <div className="extension-batch-bar" role="region" aria-label="批量操作">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-semibold text-foreground">
+                已选 {selected.length} 项
+              </span>
+              <span className="text-muted">（最多 100 项）</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={unavailable || !enableTargets.length}
+                onClick={() => batch(true)}
+              >
+                启用
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={unavailable || !disableTargets.length}
+                onClick={() => batch(false)}
+              >
+                禁用
+              </Button>
               <Button
                 size="xs"
                 variant="ghost"
-                disabled={unavailable || !currentPage.entries.some(canToggle)}
-                onClick={() =>
-                  setSelected(
-                    currentPage.entries
-                      .filter(canToggle)
-                      .map((entry) => entry.id),
-                  )
-                }
+                onClick={() => setSelected([])}
               >
-                选择本页
+                清空选择
               </Button>
-              {selected.length > 0 && (
-                <>
-                  <span>已选 {selected.length} 项，最多 100 项</span>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={
-                      unavailable || !batchTargets(entries, selected, true).length
-                    }
-                    onClick={() => batch(true)}
-                  >
-                    启用
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={
-                      unavailable ||
-                      !batchTargets(entries, selected, false).length
-                    }
-                    onClick={() => batch(false)}
-                  >
-                    禁用
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => setSelected([])}
-                  >
-                    清空选择
-                  </Button>
-                </>
-              )}
             </div>
-          )}
-          onQuery={setQuery}
-          onFilter={setFilter}
-          onSource={setSource}
-          onSort={setSort}
-          onClear={clearFilters}
-        />
-        {loading && (
-          <div role="status" className="rounded-xl border border-default px-4 py-3 text-xs text-muted">
-            <div className="flex items-center gap-2"><IconRefresh size={14} className="motion-safe:animate-spin" aria-hidden="true" />{inventory ? "正在刷新，暂时显示上次读取结果…" : "正在读取配置…"}</div>
-            {!inventory && <div aria-hidden="true" className="mt-4 space-y-4">{[0, 1, 2].map((row) => <div key={row} className="flex items-center gap-3"><div className="size-9 rounded-lg bg-default/50" /><div className="flex-1 space-y-2"><div className="h-3 w-1/3 rounded bg-default/50" /><div className="h-2 w-2/3 rounded bg-default/30" /></div></div>)}</div>}
           </div>
         )}
+
+        {loading && !inventory && (
+          <div
+            role="status"
+            className="py-3 text-xs text-muted"
+          >
+            <div className="flex items-center gap-2 font-medium text-foreground/80">
+              <IconRefresh
+                size={14}
+                className="motion-safe:animate-spin text-link"
+                aria-hidden="true"
+              />
+              正在读取配置…
+            </div>
+            <div aria-hidden="true" className="mt-3.5 space-y-2.5">
+              {[0, 1, 2].map((row) => (
+                <div
+                  key={row}
+                  className="flex items-center gap-3 border-b border-[var(--codey-border-subtle)] py-3"
+                >
+                  <div className="size-10 rounded-xl bg-default/50" />
+                  <div className="flex-1 space-y-2">
+                    <div className="h-3.5 w-1/3 rounded bg-default/50" />
+                    <div className="h-2.5 w-2/3 rounded bg-default/30" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {inventory && (
           <ExtensionList
             kind={kind}
@@ -594,32 +648,34 @@ function CodexExtensionsPageComponent({
             checks={controller.checks}
             revision={inventory.revision}
             filtered={!!query.trim() || filter !== "all" || source !== "all"}
+            onClearFilters={clearFilters}
           />
         )}
+
         {inventory && currentPage.pages > 1 && (
-          <nav
-            aria-label="资源分页"
-            className="flex flex-wrap items-center justify-end gap-3 pt-1 text-xs text-muted"
-          >
-            <span>
-              第 {currentPage.page} / {currentPage.pages} 页 · 每页 20 项
+          <nav aria-label="资源分页" className="extension-pagination-bar">
+            <span className="tabular-nums">
+              共 {filtered.length} 项 · 第 {currentPage.page} /{" "}
+              {currentPage.pages} 页 · 每页 20 项
             </span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={currentPage.page <= 1}
-              onClick={() => setPage(currentPage.page - 1)}
-            >
-              上一页
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={currentPage.page >= currentPage.pages}
-              onClick={() => setPage(currentPage.page + 1)}
-            >
-              下一页
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={currentPage.page <= 1}
+                onClick={() => setPage(currentPage.page - 1)}
+              >
+                上一页
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={currentPage.page >= currentPage.pages}
+                onClick={() => setPage(currentPage.page + 1)}
+              >
+                下一页
+              </Button>
+            </div>
           </nav>
         )}
       </div>
@@ -640,7 +696,7 @@ function CodexExtensionsPageComponent({
           >
             <DialogHeader className="shrink-0 pb-3">
               <div className="flex items-start gap-3.5">
-                <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-accent">
+                <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-link">
                   {draft.kind === "mcp" ? (
                     <IconServer size={20} stroke={1.75} aria-hidden="true" />
                   ) : draft.kind === "install" ? (

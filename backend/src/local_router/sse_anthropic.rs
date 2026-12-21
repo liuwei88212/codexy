@@ -9,20 +9,63 @@ pub(crate) fn anthropic_message_to_responses_body(
     anthropic_message_to_responses_body_with_tool_bridge(message, fallback_model, &tool_bridge)
 }
 
+#[cfg(test)]
 pub(crate) fn anthropic_message_to_responses_body_with_tool_bridge(
     message: &Value,
     fallback_model: &str,
     tool_bridge: &ResponsesToolBridge,
 ) -> Result<Value> {
-    check_context_length_error(message)?;
-    if message.get("type").and_then(Value::as_str) == Some("error") {
-        let detail = message
-            .get("error")
-            .and_then(|error| error.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or("未知错误");
-        anyhow::bail!("Anthropic Messages 返回错误：{detail}");
+    convert_anthropic_message(
+        message,
+        fallback_model,
+        tool_bridge,
+        AnthropicInputTokens::Uncached,
+    )
+}
+
+pub(crate) fn anthropic_incomplete_reason(stop_reason: Option<&str>) -> Option<&'static str> {
+    match stop_reason {
+        Some("max_tokens" | "model_context_window_exceeded" | "pause_turn") => {
+            Some("max_output_tokens")
+        }
+        Some("refusal") => Some("content_filter"),
+        _ => None,
     }
+}
+
+/// 转换上游消息，并按该线路已观察到的用量口径换算输入 Token。
+pub(crate) fn anthropic_message_to_route_responses_body(
+    message: &Value,
+    fallback_model: &str,
+    tool_bridge: &ResponsesToolBridge,
+    route: &RouteTarget,
+) -> Result<Value> {
+    let input_tokens = message
+        .get("usage")
+        .map(|usage| observe_anthropic_input_tokens(route, usage))
+        .unwrap_or(AnthropicInputTokens::Uncached);
+    convert_anthropic_message(message, fallback_model, tool_bridge, input_tokens)
+}
+
+fn flush_anthropic_message_content(message_content: &mut Vec<Value>, output: &mut Vec<Value>) {
+    if !message_content.is_empty() {
+        output.push(json!({
+            "id":format!("msg_codey_{}", Uuid::new_v4()),
+            "type":"message",
+            "status":"completed",
+            "role":"assistant",
+            "content":std::mem::take(message_content),
+        }));
+    }
+}
+
+fn convert_anthropic_message(
+    message: &Value,
+    fallback_model: &str,
+    tool_bridge: &ResponsesToolBridge,
+    input_tokens: AnthropicInputTokens,
+) -> Result<Value> {
+    check_upstream_stream_failure(message)?;
     let content = message
         .get("content")
         .and_then(Value::as_array)
@@ -49,14 +92,11 @@ pub(crate) fn anthropic_message_to_responses_body_with_tool_bridge(
                 }));
             }
             "refusal" => {
-                let refusal = block
-                    .get("refusal")
-                    .or_else(|| block.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let refusal = anthropic_refusal_text(block)?;
                 message_content.push(json!({"type":"refusal","refusal":refusal}));
             }
             "tool_use" => {
+                flush_anthropic_message_content(&mut message_content, &mut output);
                 let call_id = block
                     .get("id")
                     .and_then(Value::as_str)
@@ -86,23 +126,10 @@ pub(crate) fn anthropic_message_to_responses_body_with_tool_bridge(
             // Signature/redacted blocks are provider state and have no safe
             // stateless Responses representation.
             "thinking" | "redacted_thinking" => {}
-            other => {
-                anyhow::bail!("Anthropic content block 类型 {other} 不能转换为 Responses output")
-            }
+            _ => anyhow::bail!("Anthropic content block 类型不支持转换为 Responses output"),
         }
     }
-    if !message_content.is_empty() {
-        output.insert(
-            0,
-            json!({
-                "id":format!("msg_codey_{}", Uuid::new_v4()),
-                "type":"message",
-                "status":"completed",
-                "role":"assistant",
-                "content":message_content,
-            }),
-        );
-    }
+    flush_anthropic_message_content(&mut message_content, &mut output);
     if output.is_empty() {
         output.push(json!({
             "id":format!("msg_codey_{}", Uuid::new_v4()),
@@ -113,11 +140,7 @@ pub(crate) fn anthropic_message_to_responses_body_with_tool_bridge(
         }));
     }
     let stop_reason = message.get("stop_reason").and_then(Value::as_str);
-    let incomplete_reason = match stop_reason {
-        Some("max_tokens") => Some("max_output_tokens"),
-        Some("refusal") => Some("content_filter"),
-        _ => None,
-    };
+    let incomplete_reason = anthropic_incomplete_reason(stop_reason);
     let status = if incomplete_reason.is_some() {
         "incomplete"
     } else {
@@ -139,48 +162,153 @@ pub(crate) fn anthropic_message_to_responses_body_with_tool_bridge(
         "error":Value::Null,
         "incomplete_details":incomplete_reason.map(|reason| json!({"reason":reason})),
     });
-    if let Some(usage) = message.get("usage") {
-        responses
-            .as_object_mut()
-            .expect("Responses wrapper must be an object")
-            .insert(
-                "usage".to_string(),
-                anthropic_usage_to_responses_usage(usage),
-            );
+    if let Some(usage) = message
+        .get("usage")
+        .and_then(|usage| anthropic_usage_to_responses_usage(usage, input_tokens))
+    {
+        responses["usage"] = usage;
     }
     Ok(responses)
 }
 
-pub(crate) fn anthropic_usage_to_responses_usage(usage: &Value) -> Value {
-    let uncached_input_tokens = usage
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_creation_tokens = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64);
-    let cached_tokens = usage
-        .get("cache_read_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let input_tokens = uncached_input_tokens
-        .saturating_add(cache_creation_tokens.unwrap_or(0))
-        .saturating_add(cached_tokens);
-    let output_tokens = usage
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let mut input_details = json!({"cached_tokens": cached_tokens});
-    if let Some(writes) = cache_creation_tokens {
-        input_details["cache_write_tokens"] = json!(writes);
+/// Anthropic 规定 `input_tokens` 只含未命中缓存的部分；部分 OpenAI 转
+/// Anthropic 的中继沿用 OpenAI 口径，把缓存读写也算进 `input_tokens`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnthropicInputTokens {
+    Uncached,
+    IncludesCache,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AnthropicInputTokensEvidence {
+    #[default]
+    Unknown,
+    /// 缓存读取接近但从未超过 `input_tokens` 的次数。
+    Suspected(u8),
+    Uncached,
+    IncludesCache,
+}
+
+/// 连续出现这么多次高比例缓存读取且从未超过 `input_tokens`，才认定线路
+/// 使用含缓存口径；标准口径在缓存命中稳定后，读取量很快就会超过未缓存部分。
+const ANTHROPIC_INCLUSIVE_USAGE_SAMPLES: u8 = 3;
+const ANTHROPIC_USAGE_EVIDENCE_ROUTES: usize = 256;
+
+static ANTHROPIC_INPUT_TOKENS_EVIDENCE: std::sync::LazyLock<
+    Mutex<HashMap<String, AnthropicInputTokensEvidence>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[derive(serde::Deserialize)]
+struct AnthropicUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+}
+
+fn anthropic_counts(usage: &Value) -> Option<AnthropicUsage> {
+    usage.as_object()?;
+    serde::Deserialize::deserialize(usage).ok()
+}
+
+fn is_official_anthropic_upstream(url: Option<&str>) -> bool {
+    let Some(url) = url.and_then(|raw| reqwest::Url::parse(raw).ok()) else {
+        return false;
+    };
+    url.host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.anthropic.com"))
+}
+
+/// 记录一次上游用量并返回本次应采用的口径。官方 `api.anthropic.com` 始终遵循标准
+/// 未含缓存口径；缓存读取+写入超过 `input_tokens` 只可能是标准口径并立即生效；
+/// 含缓存口径只能由第三方中继的多次样本推断，推断前按 Anthropic 规范计算。
+pub(crate) fn observe_anthropic_input_tokens(
+    route: &RouteTarget,
+    usage: &Value,
+) -> AnthropicInputTokens {
+    if is_official_anthropic_upstream(route.upstream_url.as_deref().ok()) {
+        return AnthropicInputTokens::Uncached;
     }
-    json!({
-        "input_tokens":input_tokens,
-        "input_tokens_details":input_details,
-        "output_tokens":output_tokens,
-        "output_tokens_details":{"reasoning_tokens":0},
-        "total_tokens":input_tokens.saturating_add(output_tokens),
-    })
+    let Some(counts) = anthropic_counts(usage) else {
+        return AnthropicInputTokens::Uncached;
+    };
+    let input = counts.input_tokens;
+    let cache_read = counts.cache_read_input_tokens.unwrap_or(0);
+    let Some(cache_total) = cache_read.checked_add(counts.cache_creation_input_tokens.unwrap_or(0))
+    else {
+        return AnthropicInputTokens::Uncached;
+    };
+    let key = format!(
+        "{}\0{}",
+        route.provider_id,
+        route.upstream_url.as_deref().unwrap_or_default()
+    );
+    let mut evidence = ANTHROPIC_INPUT_TOKENS_EVIDENCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !evidence.contains_key(&key)
+        && evidence.len() >= ANTHROPIC_USAGE_EVIDENCE_ROUTES
+        && let Some(evict_key) = evidence.keys().next().cloned()
+    {
+        evidence.remove(&evict_key);
+    }
+    let state = evidence.entry(key).or_default();
+    if cache_total > input {
+        *state = AnthropicInputTokensEvidence::Uncached;
+    } else {
+        *state = next_anthropic_input_tokens_evidence(*state, input, cache_read);
+    }
+    if *state == AnthropicInputTokensEvidence::IncludesCache {
+        AnthropicInputTokens::IncludesCache
+    } else {
+        AnthropicInputTokens::Uncached
+    }
+}
+
+fn next_anthropic_input_tokens_evidence(
+    state: AnthropicInputTokensEvidence,
+    input: u64,
+    cache_read: u64,
+) -> AnthropicInputTokensEvidence {
+    use AnthropicInputTokensEvidence::*;
+    if cache_read == 0 {
+        return state;
+    }
+    if cache_read > input {
+        return Uncached;
+    }
+    match state {
+        Uncached | IncludesCache => state,
+        // 读取量达到 input_tokens 的 80% 以上：标准口径下这相当于命中率
+        // 44%–50%，在持续续写的对话里很少连续出现。
+        _ if u128::from(cache_read) * 5 < u128::from(input) * 4 => state,
+        Unknown => Suspected(1),
+        Suspected(count) if count + 1 >= ANTHROPIC_INCLUSIVE_USAGE_SAMPLES => IncludesCache,
+        Suspected(count) => Suspected(count + 1),
+    }
+}
+
+pub(crate) fn anthropic_usage_to_responses_usage(
+    usage: &Value,
+    semantics: AnthropicInputTokens,
+) -> Option<Value> {
+    let counts = anthropic_counts(usage)?;
+    let input = match semantics {
+        AnthropicInputTokens::Uncached => counts
+            .input_tokens
+            .checked_add(counts.cache_creation_input_tokens.unwrap_or(0))?
+            .checked_add(counts.cache_read_input_tokens.unwrap_or(0))?,
+        AnthropicInputTokens::IncludesCache => counts.input_tokens,
+    };
+    // Anthropic 的推理用量已并入输出，沿用 Responses 桥接格式中的独立计数 0。
+    responses_usage(
+        input,
+        counts.output_tokens,
+        None,
+        counts.cache_read_input_tokens,
+        counts.cache_creation_input_tokens,
+        Some(0),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -200,7 +328,7 @@ pub(crate) struct AnthropicSseAccumulator {
     pub(crate) model: String,
     pub(crate) blocks: BTreeMap<usize, AnthropicSseBlock>,
     pub(crate) stop_reason: Option<String>,
-    pub(crate) usage: serde_json::Map<String, Value>,
+    pub(super) usage: StreamUsage,
     pub(crate) stopped: bool,
 }
 
@@ -212,7 +340,7 @@ impl AnthropicSseAccumulator {
             model: model.to_string(),
             blocks: BTreeMap::new(),
             stop_reason: None,
-            usage: serde_json::Map::new(),
+            usage: StreamUsage::default(),
             stopped: false,
         }
     }
@@ -222,6 +350,16 @@ impl AnthropicSseAccumulator {
             retain_text: false,
             ..Self::new(model)
         }
+    }
+
+    fn start_block(&mut self, index: usize, block: &Value) -> Result<()> {
+        let std::collections::btree_map::Entry::Vacant(slot) = self.blocks.entry(index) else {
+            anyhow::bail!(
+                "Anthropic SSE content_block_start 重复使用 index={index}，请为新内容块分配独立索引"
+            );
+        };
+        slot.insert(anthropic_sse_block_from_value(block, self.retain_text)?);
+        Ok(())
     }
 
     pub(crate) fn ingest(&mut self, event: &Value) -> Result<()> {
@@ -251,15 +389,10 @@ impl AnthropicSseAccumulator {
                 {
                     self.model = model.to_string();
                 }
-                if let Some(usage) = message.get("usage").and_then(Value::as_object) {
-                    self.usage.extend(usage.clone());
-                }
+                self.usage.merge(message.get("usage"));
                 if let Some(content) = message.get("content").and_then(Value::as_array) {
                     for (index, block) in content.iter().enumerate() {
-                        self.blocks.insert(
-                            index,
-                            anthropic_sse_block_from_value(block, self.retain_text)?,
-                        );
+                        self.start_block(index, block)?;
                     }
                 }
             }
@@ -268,10 +401,7 @@ impl AnthropicSseAccumulator {
                 let block = event
                     .get("content_block")
                     .ok_or_else(|| anyhow::anyhow!("content_block_start 缺少 content_block"))?;
-                self.blocks.insert(
-                    index,
-                    anthropic_sse_block_from_value(block, self.retain_text)?,
-                );
+                self.start_block(index, block)?;
             }
             "content_block_delta" => {
                 let index = anthropic_sse_index(event)?;
@@ -283,47 +413,35 @@ impl AnthropicSseAccumulator {
                     .get("type")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("Anthropic content delta 缺少 type"))?;
-                let block = self.blocks.entry(index).or_default();
-                match delta_type {
-                    "text_delta" => {
-                        if block.block_type.is_empty() {
-                            block.block_type = "text".to_string();
-                        }
-                        if self.retain_text {
-                            block.text.push_str(
-                                delta
-                                    .get("text")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default(),
-                            );
-                        }
-                    }
-                    "input_json_delta" => {
-                        if block.block_type.is_empty() {
-                            block.block_type = "tool_use".to_string();
-                        }
-                        block.partial_json.push_str(
-                            delta
-                                .get("partial_json")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default(),
-                        );
-                    }
-                    "thinking_delta" => {
-                        if block.block_type.is_empty() {
-                            block.block_type = "thinking".to_string();
-                        }
-                        if self.retain_text {
-                            block.text.push_str(
-                                delta
-                                    .get("thinking")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default(),
-                            );
-                        }
-                    }
-                    "signature_delta" | "citations_delta" => {}
-                    other => anyhow::bail!("不支持的 Anthropic content delta 类型 {other}"),
+                let (kind, field) = match delta_type {
+                    "text_delta" => ("text", "text"),
+                    "input_json_delta" => ("tool_use", "partial_json"),
+                    "thinking_delta" => ("thinking", "thinking"),
+                    "signature_delta" | "citations_delta" => return Ok(()),
+                    _ => anyhow::bail!(
+                        "Anthropic SSE content_block_delta 的类型不受支持（index={index}）"
+                    ),
+                };
+                let fragment = delta.get(field).and_then(Value::as_str).with_context(|| {
+                    format!("Anthropic SSE {delta_type}.{field} 必须是字符串（index={index}）")
+                })?;
+                // 兼容省略 start 的文本增量，但同一索引不能混入另一种内容。
+                let block = self
+                    .blocks
+                    .entry(index)
+                    .or_insert_with(|| AnthropicSseBlock {
+                        block_type: kind.to_owned(),
+                        ..Default::default()
+                    });
+                if block.block_type != kind {
+                    anyhow::bail!(
+                        "Anthropic SSE {delta_type} 与内容块类型不符（index={index}），请检查索引"
+                    );
+                }
+                if kind == "tool_use" {
+                    block.partial_json.push_str(fragment);
+                } else if self.retain_text {
+                    block.text.push_str(fragment);
                 }
             }
             "content_block_stop" => {}
@@ -335,14 +453,57 @@ impl AnthropicSseAccumulator {
                 {
                     self.stop_reason = Some(stop_reason.to_string());
                 }
-                if let Some(usage) = event.get("usage").and_then(Value::as_object) {
-                    self.usage.extend(usage.clone());
-                }
+                self.usage.merge(event.get("usage"));
             }
             "message_stop" => self.stopped = true,
-            other => anyhow::bail!("不支持的 Anthropic SSE 事件类型 {other}"),
+            _ => anyhow::bail!("Anthropic SSE 事件 type 不受支持"),
         }
         Ok(())
+    }
+
+    pub(crate) fn finish_streaming(
+        self,
+        route: &RouteTarget,
+        tool_bridge: &ResponsesToolBridge,
+    ) -> Result<(String, Option<Value>, Option<&'static str>)> {
+        if !self.stopped
+            && self
+                .stop_reason
+                .as_deref()
+                .is_none_or(|reason| reason.trim().is_empty())
+        {
+            anyhow::bail!("Anthropic Messages SSE 在结束事件或 stop_reason 前断开");
+        }
+        for block in self.blocks.into_values() {
+            match block.block_type.as_str() {
+                "text" | "refusal" | "thinking" | "redacted_thinking" => {}
+                "tool_use" => {
+                    if block.id.is_empty() || block.name.is_empty() {
+                        anyhow::bail!("Anthropic 流式 tool_use 缺少 id 或 name");
+                    }
+                    if block.partial_json.trim().is_empty() {
+                        if let Some(input) = &block.input
+                            && !input.is_object()
+                        {
+                            anyhow::bail!("Anthropic 流式 tool_use.input 必须是 JSON 对象");
+                        }
+                    } else {
+                        let parsed = serde_json::from_str::<Value>(&block.partial_json)
+                            .context("Anthropic 流式 tool_use 参数不是有效 JSON")?;
+                        if !parsed.is_object() {
+                            anyhow::bail!("Anthropic 流式 tool_use.input 必须是 JSON 对象");
+                        }
+                    }
+                    let _ = tool_bridge.restore_upstream_name(&block.name)?;
+                }
+                _ => anyhow::bail!("Anthropic content block 类型不受支持"),
+            }
+        }
+        let incomplete_reason = anthropic_incomplete_reason(self.stop_reason.as_deref());
+        let raw_usage = self.usage.counts;
+        let semantics = observe_anthropic_input_tokens(route, &raw_usage);
+        let usage = anthropic_usage_to_responses_usage(&raw_usage, semantics);
+        Ok((self.model, usage, incomplete_reason))
     }
 
     pub(crate) fn into_message(self) -> Result<Value> {
@@ -366,7 +527,7 @@ impl AnthropicSseAccumulator {
             "model":self.model,
             "content":content,
             "stop_reason":self.stop_reason,
-            "usage":Value::Object(self.usage),
+            "usage":self.usage.counts,
         }))
     }
 }
@@ -376,7 +537,25 @@ pub(crate) fn anthropic_sse_index(event: &Value) -> Result<usize> {
         .get("index")
         .and_then(Value::as_u64)
         .and_then(|index| usize::try_from(index).ok())
-        .ok_or_else(|| anyhow::anyhow!("Anthropic SSE 事件缺少有效 index"))
+        .filter(|&index| index != usize::MAX)
+        .context("Anthropic SSE 事件缺少有效 index，请从 0 开始编号")
+}
+
+fn anthropic_block_string<'a>(block: &'a Value, field: &str) -> Result<&'a str> {
+    match block.get(field) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => anyhow::bail!("Anthropic content block {field} 必须是字符串"),
+    }
+}
+
+fn anthropic_refusal_text(block: &Value) -> Result<&str> {
+    let field = if block["refusal"].is_null() {
+        "text"
+    } else {
+        "refusal"
+    };
+    anthropic_block_string(block, field)
 }
 
 fn anthropic_sse_block_from_value(block: &Value, retain_text: bool) -> Result<AnthropicSseBlock> {
@@ -384,29 +563,21 @@ fn anthropic_sse_block_from_value(block: &Value, retain_text: bool) -> Result<An
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("Anthropic content block 缺少 type"))?;
+    let text = match block_type {
+        "text" => anthropic_block_string(block, "text")?,
+        "refusal" => anthropic_refusal_text(block)?,
+        "thinking" | "redacted_thinking" => anthropic_block_string(block, "thinking")?,
+        _ => "",
+    };
     Ok(AnthropicSseBlock {
         block_type: block_type.to_string(),
         text: if retain_text {
-            block
-                .get("text")
-                .or_else(|| block.get("thinking"))
-                .or_else(|| block.get("refusal"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
+            text.to_owned()
         } else {
             String::new()
         },
-        id: block
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        name: block
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+        id: anthropic_block_string(block, "id")?.to_owned(),
+        name: anthropic_block_string(block, "name")?.to_owned(),
         input: block.get("input").cloned(),
         partial_json: String::new(),
     })
@@ -439,7 +610,7 @@ pub(crate) fn anthropic_sse_block_into_value(block: AnthropicSseBlock) -> Result
                 "input":input,
             }))
         }
-        other => anyhow::bail!("不支持的 Anthropic content block 类型 {other}"),
+        _ => anyhow::bail!("Anthropic content block 类型不受支持"),
     }
 }
 
@@ -450,6 +621,7 @@ pub(crate) async fn collect_anthropic_message_sse(
 ) -> Result<Value> {
     let mut accumulator = AnthropicSseAccumulator::new(model);
     collect_sse_frames(prepared, &mut accumulator, probe).await?;
+    accumulator.usage.report_invalid(probe);
     accumulator.into_message()
 }
 
@@ -457,108 +629,6 @@ pub(crate) fn parse_anthropic_message_sse_bytes(bytes: &[u8], model: &str) -> Re
     let mut accumulator = AnthropicSseAccumulator::new(model);
     parse_sse_frames(bytes, &mut accumulator)?;
     accumulator.into_message()
-}
-
-pub(crate) async fn stream_anthropic_messages_as_responses<D>(
-    downstream: &mut D,
-    mut prepared: PreparedUpstreamResponse,
-    model: &str,
-    route: &RouteTarget,
-    tool_bridge: &ResponsesToolBridge,
-) -> Result<()>
-where
-    D: ResponsesDownstream + ?Sized,
-{
-    let mut output = ResponsesSseState::new(model, tool_bridge);
-    let retry_advice = prepared.retry_advice.clone();
-    prepared.retained.get_or_insert_with(Default::default);
-    output.start(downstream).await?;
-    let mut accumulator = AnthropicSseAccumulator::for_streaming(model);
-    let request_log_probe = downstream.request_log_probe().cloned();
-    let result: Result<()> = async {
-        let mut buffer = Vec::new();
-        let mut cursor = SseCursor::default();
-        while let Some(chunk) = await_upstream(
-            downstream,
-            read_prepared_upstream_chunk(
-                &mut prepared,
-                "读取 Anthropic Messages SSE 流失败",
-                request_log_probe.as_ref(),
-            ),
-        )
-        .await??
-        {
-            compact_sse_buffer(&mut buffer, &mut cursor);
-            buffer.extend_from_slice(&chunk);
-            ensure_sse_buffer_within_limit(&buffer, cursor.consumed)?;
-            while let Some(frame) = take_next_sse_frame(&buffer, &mut cursor) {
-                let Some(data) = sse_frame_data(frame)? else {
-                    continue;
-                };
-                let event = serde_json::from_str::<Value>(&data)
-                    .context("Anthropic Messages SSE data 不是有效 JSON")?;
-                accumulator.ingest(&event)?;
-                emit_anthropic_stream_event(&mut output, downstream, &event).await?;
-            }
-            if accumulator.stopped {
-                break;
-            }
-        }
-        if !accumulator.stopped
-            && !buffer[cursor.consumed..]
-                .iter()
-                .all(u8::is_ascii_whitespace)
-            && let Some(data) = sse_frame_data(&buffer[cursor.consumed..])?
-        {
-            let event = serde_json::from_str::<Value>(&data)
-                .context("Anthropic Messages SSE 末尾 data 不是有效 JSON")?;
-            accumulator.ingest(&event)?;
-            emit_anthropic_stream_event(&mut output, downstream, &event).await?;
-        }
-        // Text is already retained by output. Keep tool and unknown blocks in
-        // the existing conversion so validation and error ordering stay intact.
-        accumulator.blocks.retain(|_, block| {
-            !matches!(
-                block.block_type.as_str(),
-                "text" | "refusal" | "thinking" | "redacted_thinking"
-            )
-        });
-        let message = accumulator.into_message()?;
-        observe_upstream_response_model(request_log_probe.as_ref(), &message);
-        let completed =
-            anthropic_message_to_responses_body_with_tool_bridge(&message, model, tool_bridge)?;
-        drop(message);
-        if output.output_order.is_empty() {
-            let events = output.ensure_message();
-            output.write_events(downstream, events).await?;
-        }
-        let usage = completed.get("usage").cloned();
-        let incomplete_reason = completed
-            .get("incomplete_details")
-            .and_then(|details| details.get("reason"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        drop(completed);
-        output
-            .finish(downstream, usage, incomplete_reason.as_deref())
-            .await
-    }
-    .await;
-    if let Err(error) = result {
-        if error.is::<DownstreamClosed>() {
-            return Err(error);
-        }
-        observe_upstream_stream_error(request_log_probe.as_ref(), &error, route);
-        let failure = streaming_response_failure(&error, route, retry_advice);
-        let _ = output
-            .fail_with_error(
-                downstream,
-                failure.normalized_event()["response"]["error"].clone(),
-            )
-            .await;
-        return Err(error);
-    }
-    Ok(())
 }
 
 pub(crate) async fn emit_anthropic_stream_event<D>(
@@ -574,7 +644,6 @@ where
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("Anthropic SSE 事件缺少 type"))?;
-    let mut events = Vec::new();
     match event_type {
         "message_start" => {
             if let Some(content) = event
@@ -583,7 +652,7 @@ where
                 .and_then(Value::as_array)
             {
                 for (index, block) in content.iter().enumerate() {
-                    events.extend(anthropic_stream_block_start(output, index, block)?);
+                    emit_anthropic_stream_block_start(output, downstream, index, block).await?;
                 }
             }
         }
@@ -592,7 +661,7 @@ where
             let block = event
                 .get("content_block")
                 .ok_or_else(|| anyhow::anyhow!("content_block_start 缺少 content_block"))?;
-            events.extend(anthropic_stream_block_start(output, index, block)?);
+            emit_anthropic_stream_block_start(output, downstream, index, block).await?;
         }
         "content_block_delta" => {
             let index = anthropic_sse_index(event)?;
@@ -601,79 +670,103 @@ where
                 .and_then(Value::as_object)
                 .ok_or_else(|| anyhow::anyhow!("content_block_delta 缺少 delta"))?;
             match delta.get("type").and_then(Value::as_str) {
-                Some("text_delta") => events.extend(
-                    output.text_delta(
-                        delta
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default(),
-                    ),
-                ),
-                Some("input_json_delta") => events.extend(output.tool_delta(
-                    index,
-                    None,
-                    None,
-                    delta.get("partial_json").and_then(Value::as_str),
-                    None,
-                )?),
+                Some("text_delta") => {
+                    output
+                        .emit_message_delta(
+                            downstream,
+                            StreamMessagePart::Text,
+                            delta
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        )
+                        .await?
+                }
+                Some("input_json_delta") => {
+                    output
+                        .emit_tool_delta(
+                            downstream,
+                            index,
+                            None,
+                            None,
+                            delta.get("partial_json").and_then(Value::as_str),
+                            None,
+                            false,
+                        )
+                        .await?
+                }
                 Some("thinking_delta" | "signature_delta" | "citations_delta") => {}
-                Some(other) => anyhow::bail!("不支持的 Anthropic content delta 类型 {other}"),
+                Some(_) => anyhow::bail!(
+                    "Anthropic SSE content_block_delta 的类型不受支持（index={index}）"
+                ),
                 None => anyhow::bail!("Anthropic content delta 缺少 type"),
             }
         }
-        "ping" | "content_block_stop" | "message_delta" | "message_stop" => {}
-        other => anyhow::bail!("不支持的 Anthropic SSE 事件类型 {other}"),
+        "content_block_stop" => {
+            if let Ok(index) = anthropic_sse_index(event) {
+                output.finish_tool_block(downstream, index).await?;
+            }
+        }
+        "ping" | "message_delta" | "message_stop" => {}
+        _ => anyhow::bail!("Anthropic SSE 事件 type 不受支持"),
     }
-    output.write_events(downstream, events).await
+    Ok(())
 }
 
-pub(crate) fn anthropic_stream_block_start(
+async fn emit_anthropic_stream_block_start<D>(
     output: &mut ResponsesSseState<'_>,
+    downstream: &mut D,
     index: usize,
     block: &Value,
-) -> Result<Vec<Value>> {
+) -> Result<()>
+where
+    D: ResponsesDownstream + ?Sized,
+{
     let block_type = block
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("Anthropic content block 缺少 type"))?;
     match block_type {
-        "text" => Ok(output.text_delta(
-            block
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        )),
-        "refusal" => Ok(output.refusal_delta(
-            block
-                .get("refusal")
-                .or_else(|| block.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        )),
+        "text" => {
+            output
+                .emit_message_delta(
+                    downstream,
+                    StreamMessagePart::Text,
+                    anthropic_block_string(block, "text")?,
+                )
+                .await
+        }
+        "refusal" => {
+            output
+                .emit_message_delta(
+                    downstream,
+                    StreamMessagePart::Refusal,
+                    anthropic_refusal_text(block)?,
+                )
+                .await
+        }
         "tool_use" => {
             let fallback_arguments = block
                 .get("input")
                 .map(serde_json::to_string)
                 .transpose()
                 .context("序列化 Anthropic tool_use.input 失败")?;
-            output.tool_delta(
-                index,
-                block.get("id").and_then(Value::as_str),
-                block.get("name").and_then(Value::as_str),
-                None,
-                fallback_arguments,
-            )
+            let name = block.get("name").and_then(Value::as_str);
+            output
+                .emit_tool_delta(
+                    downstream,
+                    index,
+                    block.get("id").and_then(Value::as_str),
+                    name,
+                    None,
+                    fallback_arguments,
+                    name.is_some_and(|value| !value.is_empty()),
+                )
+                .await
         }
-        "thinking" | "redacted_thinking" => Ok(Vec::new()),
-        other => anyhow::bail!("不支持的 Anthropic content block 类型 {other}"),
+        "thinking" | "redacted_thinking" => Ok(()),
+        _ => anyhow::bail!("Anthropic content block 类型不受支持（index={index}）"),
     }
-}
-
-pub(crate) fn ensure_sse_buffer_within_limit(buffer: &[u8], cursor: usize) -> Result<()> {
-    if buffer.len().saturating_sub(cursor) > MAX_UPSTREAM_SSE_BUFFER_BYTES {
-        anyhow::bail!("上游 SSE 单帧超过 Codey 安全上限");
-    }
-    Ok(())
 }
 
 pub(crate) fn streaming_failure_message(
@@ -728,10 +821,48 @@ pub(crate) fn chat_message_content_text(content: &Value) -> String {
     }
 }
 
+pub(crate) fn normalize_chat_annotation(annotation: &Value) -> Option<Value> {
+    let object = annotation.as_object()?;
+    let kind = object.get("type").and_then(Value::as_str).or_else(|| {
+        object
+            .contains_key("url_citation")
+            .then_some("url_citation")
+    })?;
+    if kind == "url_citation" {
+        let nested = object.get("url_citation").and_then(Value::as_object);
+        let field = |name: &str| {
+            nested
+                .and_then(|inner| inner.get(name))
+                .or_else(|| object.get(name))
+        };
+        let url = field("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())?;
+        let start_index = field("start_index").and_then(Value::as_u64)?;
+        let end_index = field("end_index").and_then(Value::as_u64)?;
+        let title = field("title").and_then(Value::as_str).unwrap_or_default();
+        return Some(json!({
+            "type": "url_citation",
+            "url": url,
+            "title": title,
+            "start_index": start_index,
+            "end_index": end_index,
+        }));
+    }
+    (!kind.trim().is_empty()).then(|| annotation.clone())
+}
+
 pub(crate) fn chat_message_annotations(message: &serde_json::Map<String, Value>) -> Value {
-    message
+    let annotations = message
         .get("annotations")
-        .filter(|annotations| annotations.is_array())
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(normalize_chat_annotation)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Value::Array(annotations)
 }

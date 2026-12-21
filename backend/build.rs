@@ -3,6 +3,20 @@ use std::process::Command;
 mod build_computer_use;
 
 fn main() {
+    // Cargo 以 +N 保存定制修订号；Windows 资源、控制台、更新清单都使用同一四段版本。
+    let cargo = env!("CARGO_PKG_VERSION");
+    let (version, _revision) = match cargo.split_once('+') {
+        Some((base, revision)) => {
+            let revision = revision
+                .parse::<u16>()
+                .expect("定制修订号应在 1 到 65535 之间");
+            assert_ne!(revision, 0, "定制修订号从 1 开始");
+            let (core, pre) = base.split_at(base.find('-').unwrap_or(base.len()));
+            (format!("{core}.{revision}{pre}"), revision)
+        }
+        None => (cargo.to_owned(), 0),
+    };
+    println!("cargo:rustc-env=CODEY_APP_VERSION={version}");
     build_computer_use::build();
     for path in [
         "../src",
@@ -49,12 +63,25 @@ fn main() {
     }
 
     #[cfg(windows)]
-    embed_windows_icon();
+    embed_windows_icon(&version, _revision);
 }
 
 #[cfg(windows)]
-fn embed_windows_icon() {
+fn embed_windows_icon(version: &str, revision: u16) {
     let mut resource = winres::WindowsResource::new();
+    let number = [
+        env!("CARGO_PKG_VERSION_MAJOR").parse::<u16>().unwrap(),
+        env!("CARGO_PKG_VERSION_MINOR").parse::<u16>().unwrap(),
+        env!("CARGO_PKG_VERSION_PATCH").parse::<u16>().unwrap(),
+        revision,
+    ]
+    .into_iter()
+    .fold(0u64, |n, part| (n << 16) | u64::from(part));
+    resource
+        .set("FileVersion", version)
+        .set("ProductVersion", version)
+        .set_version_info(winres::VersionInfo::FILEVERSION, number)
+        .set_version_info(winres::VersionInfo::PRODUCTVERSION, number);
     // 便携 SDK 未写入系统注册表时，沿用构建进程显式指定的 SDK 路径。
     if let (Ok(sdk), Ok(version)) = (
         std::env::var("WindowsSdkDir"),

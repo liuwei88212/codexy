@@ -244,6 +244,7 @@ if (import.meta.env.DEV) {
       gpuLaunchMode: "off" as const,
       codexLaunchProxy: "",
       fastContextTools: false,
+      olem: { enabled: false, indexSearch: true, impact: true, guardedEdits: true, autoVerify: false },
       subagentOptimization: false,
       scopeGuard: false,
       subagentModel: "gpt-5.6-terra",
@@ -271,6 +272,12 @@ if (import.meta.env.DEV) {
       { id: "acct_preview_3", email: "blocked@example.com", planType: "plus", accountId: "acct_preview_3", addedAt: 1_757_200_000, isDefault: false, invalid: true, invalidReason: "官方已撤销该账号的登录凭据，需要重新添加账号" },
     ];
     let previewOfficialLoginPolls = 0;
+    // 预览重置次数：每次各有过期时间，奇数种子的最近一次在 18 小时内过期。
+    const previewResetCredits = (fetchedAt: number, availableCount: number, expiringSoon: boolean) => {
+      const expiresAt = Array.from({ length: availableCount }, (_, index) =>
+        fetchedAt + (expiringSoon && index === 0 ? 6 * 3600 : (index + 1) * 5 * 86400));
+      return { availableCount, nextExpiresAt: expiresAt[0], expiresAt };
+    };
     const previewDefaultOfficialAccountId = () => previewOfficialAccounts.find((account) => account.isDefault)?.id ?? null;
     const previewOfficialProviderId = (account: { id: string }) =>
       `codey-official-account-${account.id.replace(/[^A-Za-z0-9_-]/g, "-")}`;
@@ -303,6 +310,7 @@ if (import.meta.env.DEV) {
           clearApiKey: false,
           officialAccount: true,
           officialAccountId: account.id,
+          officialSiwc: account.siwcStatus === "active",
           supportsRemoteCompaction: false,
           supportsWebsockets: true,
           supportsNativeWebSearch: true,
@@ -426,6 +434,7 @@ if (import.meta.env.DEV) {
           includesModelId(thirdPartyModels, model),
         ),
         upstreamModels: official ? [] : upstream,
+        syncedUltrafastModels: official && !profile.officialSiwc ? ["gpt-6-astra"] : [],
         thirdPartyModelMetadata: official
           ? []
           : previewThirdPartyModelMetadata(profile, thirdPartyModels),
@@ -651,6 +660,7 @@ if (import.meta.env.DEV) {
             if (invalid) throw new Error(invalid);
           }
           plugin.enabled = Boolean(args?.enabled); plugin.status = plugin.enabled ? "enabled" : "disabled"; plugin.restartRequired = false;
+          plugin.activeVersion = plugin.enabled ? plugin.version : null;
           activePluginConfigContent = plugin.enabled ? pluginConfigContent : null;
         }
         else {
@@ -661,7 +671,9 @@ if (import.meta.env.DEV) {
           if (pluginPreviewMode === "config-conflict") pluginConfigContent = '{"value":"external"}\n';
           if (args?.expectedSha256 !== await configHash(pluginConfigContent)) throw new Error("配置文件已被其他程序修改，请重新加载后再保存。");
           pluginConfigContent = content;
-          plugin.restartRequired = plugin.enabled && (activePluginConfigContent === null || !pluginConfigBusinessValuesEqual(activePluginConfigContent, content));
+          if (plugin.enabled && plugin.activeVersion === plugin.version) activePluginConfigContent = content;
+          plugin.restartRequired = plugin.enabled && (plugin.activeVersion !== plugin.version
+            || activePluginConfigContent === null || !pluginConfigBusinessValuesEqual(activePluginConfigContent, content));
         }
         return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
       }
@@ -759,6 +771,7 @@ if (import.meta.env.DEV) {
             (account) => account.isDefault,
           ),
           providerStatus: previewProviderStatus(),
+          olemStatus: { available: true, userConfigured: false, detectionFailed: false, version: "0.1.14" },
           fastContextToolsStatus: {
             userConfigured: false,
             detectionFailed: false,
@@ -766,6 +779,19 @@ if (import.meta.env.DEV) {
         };
       }
       if (command === "detect_codex_app_path") return previewConfig.codexAppPath;
+      if (command === "storage_overview") {
+        if (args?.action !== "scan") return null;
+        return {
+          skipped: 0,
+          rows: [
+            { id: "home/sessions", label: "Codex · 会话历史", bytes: 251658240, files: 126, path: "~/.codex/sessions", skipped: 0 },
+            { id: "codey-logs", label: "Codey · 运行与请求日志", bytes: 12582912, files: 4, path: "~/.codex-session-delete", skipped: 0 },
+          ],
+        };
+      }
+      if (command === "query_olem_gain") {
+        return { projectCount: 3, eventCount: 21, duplicateReadSavedBytes: 123840, logSavedBytes: 15680, incomplete: false };
+      }
       if (command === "runtime_status") {
         const activeNotificationChannelCount =
           previewConfig.webhook.channels.filter(
@@ -866,6 +892,7 @@ if (import.meta.env.DEV) {
             },
           ],
           fastContextToolsActive: previewConfig.fastContextTools,
+          olemActive: previewConfig.olem.enabled,
           subagentOptimizationActive: previewConfig.subagentOptimization,
           notificationChannelsActive: activeNotificationChannelCount > 0,
           activeNotificationChannelCount,
@@ -991,6 +1018,12 @@ if (import.meta.env.DEV) {
           restartRequired: false,
         };
       }
+      if (command === "query_official_account_subscription") {
+        const account = previewOfficialAccounts.find((item) => item.id === args.accountId);
+        if (!account || account.invalid) return { status: "failed", message: "官方账号不可用" };
+        const days = account.isDefault ? 24 : 5;
+        return { status: "ok", subscriptionExpiresAt: Math.floor(Date.now() / 1000) + days * 86400 };
+      }
       if (command === "query_official_account_usage") {
         const fetchedAt = Math.floor(Date.now() / 1000);
         const accountId = String(args.accountId || "default");
@@ -1004,7 +1037,7 @@ if (import.meta.env.DEV) {
         for (const character of accountId) seed = (seed * 31 + character.charCodeAt(0)) % 60;
         return { status: "ok", fetchedAt, planType: account?.planType, secondary: {
           usedPercent: 20 + seed, windowMinutes: 10080, resetsAt: fetchedAt + 3 * 86400,
-        }, resetCredits: { availableCount: 1 + (seed % 3), nextExpiresAt: fetchedAt + (seed % 2 ? 6 * 3600 : 5 * 86400) } };
+        }, resetCredits: previewResetCredits(fetchedAt, 1 + (seed % 3), seed % 2 === 1) };
       }
       if (command === "query_route_request_logs" || command === "query_route_request_log_stats" || command === "query_route_request_log_models") {
         const page = Math.max(1, Number(args.page) || 1);
@@ -1173,6 +1206,7 @@ if (import.meta.env.DEV) {
           config: previewConfig,
           modelState: previewModelState,
           providerStatus: previewProviderStatus(),
+          olemStatus: { available: true, userConfigured: false, detectionFailed: false, version: "0.1.14" },
           fastContextToolsStatus: {
             userConfigured: false,
             detectionFailed: false,
@@ -1391,6 +1425,12 @@ if (import.meta.env.DEV) {
         previewConfig.modelReasoningEffortsByProvider = { ...previewConfig.modelReasoningEffortsByProvider,
           [providerId]: Object.fromEntries(Object.entries((args.reasoningEfforts as Record<string, import("../App.types").ModelReasoningEffort[]> | undefined)
             ?? previewConfig.modelReasoningEffortsByProvider?.[providerId] ?? {}).filter(([model]) => includesModelId(availableModels, model))) };
+        if (args.modelUltrafast !== undefined) {
+          previewConfig.modelUltrafastByProvider = {
+            ...previewConfig.modelUltrafastByProvider,
+            [providerId]: args.modelUltrafast as Record<string, boolean>,
+          };
+        }
         previewConfig = {
           ...previewConfig,
           settingsRevision: previewConfig.settingsRevision + 1,
@@ -1521,8 +1561,11 @@ if (import.meta.env.DEV) {
             ? args.showAccountUsageInHeader
             : previewConfig.showAccountUsageInHeader,
           profiles: previewConfig.profiles.map((profile) =>
-            profile.id === routeId && typeof args.enabled === "boolean"
-              ? { ...profile, enabled: args.enabled }
+            profile.id === routeId
+              ? {
+                  ...profile,
+                  ...(typeof args.enabled === "boolean" ? { enabled: args.enabled } : {}),
+                }
               : profile
           ),
           selectedModelsByProvider: {

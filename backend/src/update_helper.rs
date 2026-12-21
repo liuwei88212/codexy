@@ -126,14 +126,7 @@ pub(crate) fn parse_installed_version_marker(contents: &str) -> Option<String> {
     contents
         .split_whitespace()
         .map(|token| token.trim_start_matches('v'))
-        .find(|token| {
-            let mut parts = token.split('.');
-            let segments = parts.by_ref().take(3).collect::<Vec<_>>();
-            segments.len() == 3
-                && segments.iter().all(|segment| {
-                    !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit())
-                })
-        })
+        .find(|token| crate::release_version::ReleaseVersion::parse(token).is_ok())
         .map(ToString::to_string)
 }
 
@@ -179,48 +172,26 @@ fn executable_was_replaced(path: &Path, before: Option<ExecutableFingerprint>) -
 }
 
 /// 从安装包文件名解析版本号：`Codey-<version>-windows-x64-setup.exe`、
-/// 旧版的 `Codey setup <version>.exe`、以及带 v 前缀的写法都接受。只接受
-/// 恰好三段数字，避免把 `x64` 之类的标记当成版本。
+/// 旧版的 `Codey setup <version>.exe`、以及带 v 前缀的写法都接受。
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) fn version_from_installer_name(file_name: &str) -> Option<String> {
     let stem = file_name
         .strip_suffix(".exe")
         .or_else(|| file_name.strip_suffix(".EXE"))
         .unwrap_or(file_name);
-    let bytes = stem.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        let starts_version = bytes[index].is_ascii_digit()
-            && (index == 0 || !bytes[index - 1].is_ascii_digit() || bytes[index - 1] == b'.');
-        if !starts_version {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        let mut segments: Vec<&str> = Vec::new();
-        let mut cursor = index;
-        loop {
-            let digits_start = cursor;
-            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
-                cursor += 1;
-            }
-            if cursor == digits_start {
-                break;
-            }
-            segments.push(&stem[digits_start..cursor]);
-            if cursor < bytes.len() && bytes[cursor] == b'.' {
-                cursor += 1;
-                continue;
-            }
-            break;
-        }
-        let ends_cleanly = cursor >= bytes.len() || !bytes[cursor].is_ascii_digit();
-        if segments.len() == 3 && ends_cleanly {
-            return Some(segments.join("."));
-        }
-        index = start + 1;
+    // 先处理规范文件名，完整保留修订号和可能的预发布后缀。
+    if let Some(version) = stem
+        .strip_prefix("Codey-")
+        .and_then(|s| s.split_once("-windows-"))
+        .map(|(version, _)| version.trim_start_matches('v'))
+    {
+        return crate::release_version::ReleaseVersion::parse(version)
+            .ok()
+            .map(|_| version.into());
     }
-    None
+    stem.split(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .find(|s| crate::release_version::ReleaseVersion::parse(s).is_ok())
+        .map(str::to_string)
 }
 
 /// 安装结果判定策略（与平台无关，便于直接测试）：

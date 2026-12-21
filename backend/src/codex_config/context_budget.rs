@@ -42,6 +42,74 @@ fn effective_budget(document: &DocumentMut, key: &str) -> Option<i64> {
         .and_then(Item::as_integer)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GlobalContextBudget {
+    window: Option<i64>,
+    threshold: Option<i64>,
+}
+
+impl GlobalContextBudget {
+    pub(crate) fn is_configured(self) -> bool {
+        self.window.is_some() || self.threshold.is_some()
+    }
+
+    pub(crate) fn from_document(document: &DocumentMut) -> Self {
+        Self {
+            window: effective_budget(document, KEYS[0]),
+            threshold: effective_budget(document, KEYS[1]),
+        }
+    }
+
+    pub(crate) fn apply(self, model: &mut serde_json::Map<String, JsonValue>) {
+        let mut effective_window = model.get("context_window").and_then(JsonValue::as_i64);
+        let previous_window = effective_window;
+        let maximum = model.get("max_context_window").and_then(JsonValue::as_i64);
+        if let Some(window) = self.window {
+            let clamped = maximum.map_or(window, |max| window.min(max));
+            model.insert("context_window".into(), clamped.into());
+            effective_window = Some(clamped);
+        }
+        if let Some(threshold) = self.threshold {
+            // 当 context_window 被模型最大容量钳制时，必须同步按比例/上限钳制自动压缩阈值，
+            // 避免出现 auto_compact_token_limit >= context_window 导致自动压缩永远不触发。
+            let effective_threshold = match (self.window, effective_window) {
+                (Some(configured), Some(clamped)) if configured > 0 && clamped < configured => {
+                    ((i128::from(threshold) * i128::from(clamped)) / i128::from(configured))
+                        .clamp(1, i128::from(clamped.saturating_sub(1).max(1)))
+                        as i64
+                }
+                (_, Some(window)) if window > 1 && threshold >= window => window.saturating_sub(1),
+                _ => threshold,
+            };
+            model.insert(
+                "auto_compact_token_limit".into(),
+                effective_threshold.into(),
+            );
+        } else if let (Some(clamped), Some(existing_limit)) = (
+            effective_window,
+            model
+                .get("auto_compact_token_limit")
+                .and_then(JsonValue::as_i64),
+        ) {
+            if let Some(prev) = previous_window
+                && prev > 0
+                && clamped > 0
+                && clamped < prev
+            {
+                let scaled = ((i128::from(existing_limit) * i128::from(clamped)) / i128::from(prev))
+                    .clamp(1, i128::from(clamped.saturating_sub(1).max(1)))
+                    as i64;
+                model.insert("auto_compact_token_limit".into(), scaled.into());
+            } else if clamped > 1 && existing_limit >= clamped {
+                model.insert(
+                    "auto_compact_token_limit".into(),
+                    clamped.saturating_sub(1).into(),
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn prepare(
     home: &Path,
     persistent: &DocumentMut,
@@ -63,8 +131,8 @@ pub(super) fn prepare(
         .get_mut("models")
         .and_then(JsonValue::as_array_mut)
         .context("上下文预算目录缺少 models 数组")?;
-    let window = effective_budget(persistent, KEYS[0]);
-    let threshold = effective_budget(persistent, KEYS[1]);
+    let global = GlobalContextBudget::from_document(persistent);
+    let uses_shared = source == home.join(crate::model_catalog::relative_path());
     for model in models {
         let slug = model
             .get("slug")
@@ -73,16 +141,13 @@ pub(super) fn prepare(
         if contexts.keys().any(|key| crate::model_id::equal(key, slug)) {
             continue;
         }
-        // Codex 原本会先加载目录，再按全局配置覆盖；在副本中保留同样的结果。
-        if let Some(window) = window {
-            let window = model
-                .get("max_context_window")
-                .and_then(JsonValue::as_i64)
-                .map_or(window, |maximum| window.min(maximum));
-            model["context_window"] = window.into();
-        }
-        if let Some(threshold) = threshold {
-            model["auto_compact_token_limit"] = threshold.into();
+        // 全局设置覆盖目录值，私有副本仍跟随原目录中的模型声明。
+        let fields = model
+            .as_object_mut()
+            .context("上下文预算目录中的模型条目必须是对象")?;
+        global.apply(fields);
+        if uses_shared {
+            fields.insert("codey_context_from_runtime_catalog".into(), true.into());
         }
     }
     let bytes = serde_json::to_vec_pretty(&catalog)?;

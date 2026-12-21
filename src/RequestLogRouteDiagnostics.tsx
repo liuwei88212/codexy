@@ -18,6 +18,14 @@ export type UpstreamAttempt = {
   statusCode?: number | null;
   outcome: string;
   phase: string;
+  upload?: {
+    originalBytes: number;
+    encodedBytes: number;
+    submittedBytes: number;
+    connectRetries: number;
+    historyExpanded: boolean;
+    zstd: boolean;
+  } | null;
 };
 
 export type RouteDiagnostics = {
@@ -141,7 +149,7 @@ export function RequestLogRouteDiagnostics({ item }: { item: RouteDiagnostics })
       {attempts.length > 0 || omitted > 0 ? (
         <div className={decision ? "mt-3.5 border-t border-[rgb(var(--codey-ink-rgb,0,0,0))]/6 pt-3.5" : "mt-3"}>
           <h5 className="m-0 text-xs font-semibold">上游请求过程</h5>
-          <p className={`m-0 mt-1 ${labelClass}`}>按实际发送顺序记录，不包含连接握手。</p>
+          <p className={`m-0 mt-1 ${labelClass}`}>按发送顺序记录。正文大小不含协议开销，提交给网络库不代表上游已收到。</p>
           <ol className="m-0 mt-2 list-none space-y-2 p-0">
             {attempts.map((attempt, index) => (
               <li key={`${attempt.sequence}-${index}`} className="min-w-0 rounded-lg border border-[rgb(var(--codey-ink-rgb,0,0,0))]/6 bg-[var(--codey-surface,#fff)] p-2.5">
@@ -155,6 +163,15 @@ export function RequestLogRouteDiagnostics({ item }: { item: RouteDiagnostics })
                   <div><dt className={labelClass}>本次耗时</dt><dd className="m-0 mt-0.5 font-mono">{milliseconds(attempt.durationMs)}</dd></div>
                   <div><dt className={labelClass}>收到响应头</dt><dd className="m-0 mt-0.5 font-mono">{milliseconds(attempt.headerMs)}</dd></div>
                 </dl>
+                {attempt.upload && (
+                  <div className="mt-2 break-words text-[11px] text-[var(--codey-muted,#6e6e73)]">
+                    正文 {attempt.upload.originalBytes.toLocaleString()} B
+                    {attempt.upload.zstd && ` → zstd ${attempt.upload.encodedBytes.toLocaleString()} B`}
+                    {` · 已提交 ${attempt.upload.submittedBytes.toLocaleString()} B`}
+                    {attempt.upload.historyExpanded && " · 已展开历史"}
+                    {attempt.upload.connectRetries > 0 && ` · 连接重试 ${attempt.upload.connectRetries} 次`}
+                  </div>
+                )}
               </li>
             ))}
           </ol>

@@ -228,7 +228,12 @@ pub(super) fn ensure_direct_only_tool_namespace(
             .insert("features", Item::Table(normalized));
     }
     let features = ensure_root_table(doc, "features")?;
-    if matches!(
+    // Codex 也接受布尔简写。扩展命名空间时保留用户原本的启用状态。
+    if let Some(enabled) = features.get("code_mode").and_then(Item::as_bool) {
+        let mut mode = Table::new();
+        mode["enabled"] = value(enabled);
+        features.insert("code_mode", Item::Table(mode));
+    } else if matches!(
         features.get("code_mode"),
         Some(Item::Value(Value::InlineTable(_)))
     ) {
@@ -378,7 +383,7 @@ pub(super) fn mcp_server_exists(doc: &DocumentMut, server_id: &str) -> bool {
     }
 }
 
-fn ensure_mcp_servers_table(doc: &mut DocumentMut) -> Result<&mut Table> {
+pub(super) fn ensure_mcp_servers_table(doc: &mut DocumentMut) -> Result<&mut Table> {
     let inline_table = match doc.get("mcp_servers") {
         Some(Item::Value(Value::InlineTable(mcp_servers))) => Some(mcp_servers.clone()),
         _ => None,

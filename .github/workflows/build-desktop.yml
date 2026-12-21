@@ -190,12 +190,17 @@ jobs:
           APP="target/release/bundle/macos/Codey.app"
           test -x "$APP/Contents/MacOS/codey"
           test -x "$APP/Contents/MacOS/codey-fastctx"
+          test -x "$APP/Contents/MacOS/olem"
+          OLEM_VERSION="$(node -p "require('./scripts/olem-release.json').version")"
+          test "$("$APP/Contents/MacOS/olem" --version)" = "olem $OLEM_VERSION"
           test -f "$APP/Contents/Resources/Codey.icns"
           test -f "$APP/Contents/Resources/README.md"
           test -f "$APP/Contents/Resources/LICENSE"
           test -f "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
           test -f "$APP/Contents/Resources/licenses/FastCtx/LICENSE-APACHE"
           test -f "$APP/Contents/Resources/licenses/FastCtx/NOTICE"
+          test -s "$APP/Contents/Resources/licenses/Olem/LICENSE"
+          test -s "$APP/Contents/Resources/licenses/Olem/THIRD_PARTY_NOTICES.md"
           test -f "$APP/Contents/Resources/licenses/ComputerUse/LICENSE"
           plutil -lint "$APP/Contents/Info.plist"
           if codesign --verify "$APP" >/dev/null 2>&1; then
@@ -406,6 +411,11 @@ jobs:
         id: package
         shell: pwsh
         run: |
+          foreach ($file in @('codey-fastctx.exe', 'olem.exe', 'licenses/Olem/LICENSE', 'licenses/Olem/THIRD_PARTY_NOTICES.md')) {
+            if (-not (Test-Path -PathType Leaf "target/release/$file")) { throw "Missing $file" }
+          }
+          $olemVersion = node -p "require('./scripts/olem-release.json').version"
+          if ((& ./target/release/olem.exe --version) -ne "olem $olemVersion") { throw "Unexpected Olem version" }
           $version = node -p "require('./package.json').version"
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $version = $env:GITHUB_REF_NAME.TrimStart("v", "V")
@@ -447,7 +457,8 @@ jobs:
           if (-not $env:RELEASE_BUILD_ID -and $env:GITHUB_REF_TYPE -ne "tag") {
             $manifestVersion = $version -replace '-\d+$', ''
           }
-          if ($cargoVersion -ne $manifestVersion) {
+          $expectedCargo = node --input-type=module -e "import { cargoVersionForRelease } from './scripts/release-policy.mjs'; console.log(cargoVersionForRelease(process.argv[1]))" $manifestVersion
+          if ($LASTEXITCODE -ne 0 -or $cargoVersion -ne $expectedCargo) {
             throw "Cargo.toml version $cargoVersion does not match packaged version $manifestVersion. Bump the workspace version before releasing."
           }
 
@@ -598,6 +609,8 @@ jobs:
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
+          # 桌面端可能已手动发布经过本地验收的安装包；CI 只补齐缺少的平台。
+          overwrite_files: false
           generate_release_notes: true
           name: ${{ steps.release-metadata.outputs.name }}
           tag_name: ${{ steps.release-metadata.outputs.tag }}

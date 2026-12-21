@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::USER_AGENT;
-use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::AppState;
 use crate::config::ConfigStore;
+use crate::release_version::ReleaseVersion;
 use crate::system_proxy_client::SystemProxyClient;
 
 const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -24,7 +24,7 @@ static DEVICE_IDENTITY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_
 fn device_http_client_builder() -> reqwest::ClientBuilder {
     // 注册请求体和检查、上报请求头都包含密钥，禁止转发到重定向目标。
     let builder = reqwest::Client::builder()
-        .user_agent(format!("Codey/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("Codey/{}", env!("CODEY_APP_VERSION")))
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             attempt.error("设备身份请求不允许重定向")
@@ -359,7 +359,7 @@ async fn update_candidate_with_ttl(
         fetch_release_admin_update(state, release_admin_url.as_deref().unwrap(), mode).await?
     } else {
         let manifest = fetch_configured_update_manifest(state, &manifest_url).await?;
-        assess_update_manifest(env!("CARGO_PKG_VERSION"), &manifest)?
+        assess_update_manifest(env!("CODEY_APP_VERSION"), &manifest)?
     };
     let check = filter_update_policy(check, policy)?;
     if update_policy(state, mode).await? != policy {
@@ -394,10 +394,7 @@ fn filter_update_policy(
     policy: crate::config::CodeyUpdatePolicy,
 ) -> Result<UpdateCheck, String> {
     if policy == crate::config::CodeyUpdatePolicy::Stable
-        && !Version::parse(&check.latest_version)
-            .map_err(|error| error.to_string())?
-            .pre
-            .is_empty()
+        && !ReleaseVersion::parse(&check.latest_version)?.pre.is_empty()
     {
         check.update_available = false;
         check.latest_version = check.current_version.clone();
@@ -576,7 +573,7 @@ async fn load_or_register_device(
         "rollbackProtocol": 1,
         "platform": current_update_platform(),
         "arch": current_update_arch(),
-        "currentVersion": env!("CARGO_PKG_VERSION"),
+        "currentVersion": env!("CODEY_APP_VERSION"),
         // 设备管理需要一眼看到客户端环境，登记时一并带上。
         "codexVersion": current_codex_version().await,
         "osName": current_os_name(),
@@ -638,7 +635,7 @@ async fn fetch_release_admin_update(
         .map_err(|_| "发布管理服务地址无效".to_string())?;
     // Codex 与系统版本随每次检查更新上报，服务端据此判断版本是否适配本机。
     let mut query = vec![
-        ("currentVersion", env!("CARGO_PKG_VERSION").to_string()),
+        ("currentVersion", env!("CODEY_APP_VERSION").to_string()),
         ("rollbackProtocol", "1".to_string()),
         ("updatePolicy", policy.as_str().to_string()),
         ("osName", current_os_name().to_string()),
@@ -666,7 +663,7 @@ async fn fetch_release_admin_update(
     let response = request
         .header(
             USER_AGENT,
-            format!("Codey/{} release-admin-check", env!("CARGO_PKG_VERSION")),
+            format!("Codey/{} release-admin-check", env!("CODEY_APP_VERSION")),
         )
         .timeout(Duration::from_secs(10))
         .send()
@@ -681,7 +678,7 @@ async fn fetch_release_admin_update(
     if !candidate.update_available {
         let current = candidate
             .current_version
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+            .unwrap_or_else(|| env!("CODEY_APP_VERSION").to_string());
         return Ok(UpdateCheck {
             current_version: current.clone(),
             latest_version: current,
@@ -697,7 +694,7 @@ async fn fetch_release_admin_update(
         .manifest_url
         .ok_or_else(|| "发布版本缺少更新清单地址".to_string())?;
     let manifest = fetch_configured_update_manifest(state, &manifest_url).await?;
-    let mut check = assess_update_manifest(env!("CARGO_PKG_VERSION"), &manifest)?;
+    let mut check = assess_update_manifest(env!("CODEY_APP_VERSION"), &manifest)?;
     check.release_notes = candidate.release_notes.or(manifest.release_notes);
     check.policy_id = candidate.publish_id.clone();
     if let Some(directive) = candidate.rollback {
@@ -726,8 +723,8 @@ fn authorize_rollback(
     publish_id: Option<&str>,
     authenticated: bool,
 ) -> Result<(), String> {
-    let source = Version::parse(&check.current_version).map_err(|e| e.to_string())?;
-    let target = Version::parse(&check.latest_version).map_err(|e| e.to_string())?;
+    let source = ReleaseVersion::parse(&check.current_version)?;
+    let target = ReleaseVersion::parse(&check.latest_version)?;
     if !authenticated
         || directive.id.is_empty()
         || Some(directive.id.as_str()) != publish_id
@@ -854,7 +851,7 @@ async fn report_publish_event(
     let body = json!({
         "machineNo": identity.machine_no,
         "status": status,
-        "currentVersion": env!("CARGO_PKG_VERSION"),
+        "currentVersion": env!("CODEY_APP_VERSION"),
         "errorMessage": error_message,
     });
     let mut last_error = String::from("上报更新状态失败");
@@ -1002,7 +999,7 @@ async fn resolve_expected_update(
     let manifest_url = configured_update_manifest_url(state).await?;
     let manifest = fetch_configured_update_manifest(state, &manifest_url).await?;
     let check = filter_update_policy(
-        assess_update_manifest(env!("CARGO_PKG_VERSION"), &manifest)?,
+        assess_update_manifest(env!("CODEY_APP_VERSION"), &manifest)?,
         policy,
     )?;
     if !check.update_available {
@@ -1042,7 +1039,7 @@ async fn fetch_configured_update_manifest(
         .get(url)
         .header(
             USER_AGENT,
-            format!("Codey/{} update-check", env!("CARGO_PKG_VERSION")),
+            format!("Codey/{} update-check", env!("CODEY_APP_VERSION")),
         )
         .timeout(Duration::from_secs(10))
         .send()
@@ -1075,11 +1072,11 @@ fn github_release_manifest(
 ) -> Result<UpdateManifest, String> {
     let releases: Vec<GithubRelease> = serde_json::from_slice(body)
         .map_err(|error| format!("GitHub 发布信息格式无效：{error}"))?;
-    let (version, release) = releases
+    let (_, release) = releases
         .into_iter()
         .filter(|release| !release.draft)
         .filter_map(|release| {
-            let version = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
+            let version = ReleaseVersion::parse(release.tag_name.strip_prefix('v')?).ok()?;
             let experimental = release.prerelease || !version.pre.is_empty();
             if experimental && policy != crate::config::CodeyUpdatePolicy::Experimental {
                 return None;
@@ -1088,6 +1085,7 @@ fn github_release_manifest(
         })
         .max_by(|left, right| left.0.cmp(&right.0))
         .ok_or_else(|| "项目尚未发布符合更新策略的版本".to_string())?;
+    let version = &release.tag_name[1..];
     let mut assets = Vec::new();
     for asset in release.assets {
         let Some((platform, arch, package_type, _)) = [
@@ -1150,13 +1148,13 @@ pub(super) fn assess_update_manifest(
         validate_update_asset(asset)?;
     }
 
-    let current =
-        Version::parse(current_version).map_err(|error| format!("当前版本格式无效：{error}"))?;
-    let latest = Version::parse(&manifest.version)
+    let current = ReleaseVersion::parse(current_version)
+        .map_err(|error| format!("当前版本格式无效：{error}"))?;
+    let latest = ReleaseVersion::parse(&manifest.version)
         .map_err(|error| format!("更新清单版本格式无效：{error}"))?;
     Ok(UpdateCheck {
-        current_version: current.to_string(),
-        latest_version: latest.to_string(),
+        current_version: current_version.to_owned(),
+        latest_version: manifest.version.clone(),
         update_available: latest > current,
         selected_asset: selected_update_asset(&manifest.assets).map(|asset| asset_info(&asset)),
         release_notes: manifest.release_notes.clone(),
@@ -1346,7 +1344,7 @@ async fn download_update_asset(
         .get(url)
         .header(
             USER_AGENT,
-            format!("Codey/{} update-download", env!("CARGO_PKG_VERSION")),
+            format!("Codey/{} update-download", env!("CODEY_APP_VERSION")),
         )
         .timeout(Duration::from_secs(300))
         .send()
@@ -1484,8 +1482,8 @@ async fn verify_downloaded_update(
         .as_ref()
         .ok_or_else(|| "没有适用于当前系统的可安装更新包".to_string())?;
     validate_update_asset_info(asset)?;
-    let version = Version::parse(&expected_update.latest_version)
-        .map_err(|error| format!("待安装更新版本无效：{error}"))?;
+    let version = &expected_update.latest_version;
+    ReleaseVersion::parse(version).map_err(|error| format!("待安装更新版本无效：{error}"))?;
     let update_path = validate_downloaded_update_path(store, file_path)?;
     let expected_directory = update_download_dir(store)?
         .join(format!("v{version}"))
@@ -1743,7 +1741,7 @@ mod tests {
         state.config.write().await.codey_update_policy = crate::config::CodeyUpdatePolicy::Stable;
         let manifest = fetch_configured_update_manifest(&state, crate::config::GITHUB_RELEASES_URL)
             .await.unwrap();
-        let check = assess_update_manifest(env!("CARGO_PKG_VERSION"), &manifest).unwrap();
+        let check = assess_update_manifest(env!("CODEY_APP_VERSION"), &manifest).unwrap();
         assert!(check.selected_asset.is_some());
         println!("GitHub release {}", check.latest_version);
     }

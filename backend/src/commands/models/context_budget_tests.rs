@@ -66,7 +66,7 @@ fn renderer_budget(home: &Path, config: &CodeyConfig) -> Value {
         third_party_models: vec![MODEL.into()],
         ..Default::default()
     };
-    let catalog = renderer_model_catalog_value_at(config, &model_state, home);
+    let catalog = renderer_model_catalog_value_at(config, &model_state, home).unwrap();
     let metadata = catalog["model_metadata"].as_array().unwrap();
     assert_eq!(metadata.len(), 1);
     assert_eq!(metadata[0]["model"], ALIAS);

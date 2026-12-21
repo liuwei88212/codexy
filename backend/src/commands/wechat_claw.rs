@@ -34,7 +34,7 @@ const MAX_ILINK_RESPONSE_BYTES: usize = 1024 * 1024;
 /// widening the short timeout used for one-way notifications.
 pub(super) fn wechat_claw_login_http_client_builder() -> reqwest::ClientBuilder {
     Client::builder()
-        .user_agent(format!("Codey/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("Codey/{}", env!("CODEY_APP_VERSION")))
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(40))
         .redirect(redirect::Policy::none())

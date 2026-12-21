@@ -16,6 +16,7 @@ import {
 import type {
   Config,
   FastContextToolsStatus,
+  OlemStatus,
   SubagentRoleId,
 } from "./App.types";
 import {
@@ -33,6 +34,7 @@ import {
   type SubagentModelOption,
 } from "./subagentModels";
 import { SettingsPageHeader } from "./SettingsPageHeader";
+import { OlemToolsCard } from "./OlemToolsCard";
 import { validateCodexLaunchProxy } from "./urlValidation";
 import type { DiagnosticStorageTarget } from "./diagnosticStorage";
 import { NotificationChannelsCard } from "./notifications/NotificationChannelsCard";
@@ -414,6 +416,7 @@ export const SubagentPolicyCard = memo(SubagentPolicyCardComponent);
 type FeaturePolicyCardProps = {
   config: Config;
   fastContextToolsStatus: FastContextToolsStatus;
+  olemStatus: OlemStatus;
   isMacClient: boolean;
   isWindowsClient: boolean;
   cleanupBusy: boolean;
@@ -455,6 +458,7 @@ const LAUNCH_PROXY_TOOLTIP_CONTENT = (
 function FeaturePolicyCardComponent({
   config,
   fastContextToolsStatus,
+  olemStatus,
   isMacClient,
   isWindowsClient,
   cleanupBusy,
@@ -584,6 +588,67 @@ function FeaturePolicyCardComponent({
         </div>
       </section>
 
+      <section className="secondary-section code-tools-section" aria-labelledby="code-tools-title">
+        <div className="feature-policy-heading">
+          <div className="flex items-center gap-2">
+            <span className="section-title-icon" aria-hidden="true">
+              <IconDeviceDesktopCode size={14} />
+            </span>
+            <h3 id="code-tools-title" className="settings-section-heading">代码工具</h3>
+          </div>
+          <p>两种工具可以单独或同时启用，保存并重启 Codex 后生效。</p>
+        </div>
+        <div className="runtime-settings">
+          <div className="feature-grid">
+            <div
+              className={`feature-card ${fastContextToolsEnabled ? "active" : ""}`}
+            >
+              <div className="feature-card-header">
+                <div className="feature-card-title">
+                  <strong>FastCtx 上下文工具</strong>
+                  <Badge variant="secondary" className="font-mono">v0.2.6</Badge>
+                </div>
+                {fastctxStatusBlocksEmbedded ? (
+                  <Tooltip
+                    content={fastctxBlockedReason}
+                    position="top"
+                  >
+                    <span
+                      className="fastctx-disabled-switch-tooltip"
+                      tabIndex={0}
+                      aria-label={fastctxBlockedReason}
+                    >
+                      {fastContextToolsSwitch}
+                    </span>
+                  </Tooltip>
+                ) : (
+                  fastContextToolsSwitch
+                )}
+              </div>
+              <div className="feature-card-body">
+                <small>
+                  {fastctxStatusBlocksEmbedded
+                    ? fastContextToolsStatus.detectionFailed
+                      ? "暂时无法确认 FastCtx 状态，内置工具保持关闭"
+                      : "已检测到已配置的 FastCtx，Codey 不会重复加载内置工具"
+                    : config.fastContextTools
+                      ? "下次启动加载 Codey 内置 FastCtx 文件工具"
+                      : "读取文件、搜索文本和批量替换，支持图片与 PDF 预览"}
+                </small>
+              </div>
+            </div>
+            <OlemToolsCard
+              config={config.olem}
+              status={olemStatus}
+              isBusy={isBusy}
+              isWindowsClient={isWindowsClient}
+              popupContainer={popupContainer}
+              onChange={(olem) => onConfigChange({ ...config, olem })}
+            />
+          </div>
+        </div>
+      </section>
+
       <section className="secondary-section" aria-labelledby="runtime-title">
         <div className="feature-policy-heading">
           <div className="flex items-center gap-2">
@@ -666,44 +731,6 @@ function FeaturePolicyCardComponent({
                   {config.slimCodexPet
                     ? "已收起宠物并取消隐藏窗口预热；语音功能仍按需启用"
                     : "保留 Codex 宠物的完整功能"}
-                </small>
-              </div>
-            </div>
-
-            <div
-              className={`feature-card ${fastContextToolsEnabled ? "active" : ""}`}
-            >
-              <div className="feature-card-header">
-                <div className="feature-card-title">
-                  <strong>FastCtx 上下文工具</strong>
-                  <Badge variant="secondary" className="font-mono">v0.2.6</Badge>
-                </div>
-                {fastctxStatusBlocksEmbedded ? (
-                  <Tooltip
-                    content={fastctxBlockedReason}
-                    position="top"
-                  >
-                    <span
-                      className="fastctx-disabled-switch-tooltip"
-                      tabIndex={0}
-                      aria-label={fastctxBlockedReason}
-                    >
-                      {fastContextToolsSwitch}
-                    </span>
-                  </Tooltip>
-                ) : (
-                  fastContextToolsSwitch
-                )}
-              </div>
-              <div className="feature-card-body">
-                <small>
-                  {fastctxStatusBlocksEmbedded
-                    ? fastContextToolsStatus.detectionFailed
-                      ? "暂时无法确认 FastCtx 状态，内置工具保持关闭"
-                      : "已检测到已配置的 FastCtx，Codey 不会重复加载内置工具"
-                    : config.fastContextTools
-                      ? "下次启动加载 Codey 内置 FastCtx 文件工具"
-                      : "保持 Codex 默认文件工具，不加载额外 MCP"}
                 </small>
               </div>
             </div>

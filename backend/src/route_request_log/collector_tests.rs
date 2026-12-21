@@ -529,7 +529,7 @@ fn extracts_responses_usage_and_terminal_status() {
         }
     });
     let mut usage = RequestTokenUsage::default();
-    merge_usage(&mut usage, &value);
+    merge_usage(&mut usage, &value).unwrap();
     assert_eq!(usage.input_tokens, Some(10));
     assert_eq!(usage.output_tokens, Some(5));
     assert_eq!(usage.cached_input_tokens, Some(2));

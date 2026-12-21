@@ -1632,6 +1632,7 @@ fn renderer_catalog_routes_every_model_through_the_codey_router_carrier() {
     config = config.normalize();
 
     let model_state = model_catalog::ModelSelectionState {
+        synced_ultrafast_models: Vec::new(),
         official_models: vec![model_catalog::OfficialModelAvailability {
             slug: "gpt-5.6-sol".into(),
             display_name: "GPT-5.6 Sol".into(),
@@ -1743,6 +1744,7 @@ fn renderer_catalog_qualifies_official_models_for_every_stored_account() {
     let provider_id = config.profiles[0].provider_id().to_string();
 
     let model_state = model_catalog::ModelSelectionState {
+        synced_ultrafast_models: Vec::new(),
         official_models: vec![model_catalog::OfficialModelAvailability {
             slug: "gpt-5.6-sol".into(),
             display_name: "GPT-5.6 Sol".into(),

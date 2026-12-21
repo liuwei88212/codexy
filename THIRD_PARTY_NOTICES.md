@@ -11,7 +11,7 @@ remain under their respective licenses and copyright notices.
 `vendor/CodeyRuntime` is distributed as source under `AGPL-3.0-only`. Its
 license text is also preserved at `vendor/CodeyRuntime/LICENSE`.
 
-## Bundled context tool
+## Bundled context tools
 
 Codey's optional built-in context tool sidecar includes FastCtx.
 
@@ -34,6 +34,10 @@ The following attribution is reproduced verbatim from FastCtx's NOTICE:
     supported by, and not attributable to the author of FastCtx, who
     accepts no liability of any kind arising from this distribution or
     from anything built on top of it.
+
+Codey bundles [Olem](https://github.com/SuperGness/olem/tree/v0.1.14) as a
+separate executable under AGPL-3.0-only on supported platforms. Its license
+and third-party notices are distributed in `licenses/Olem/`.
 
 ## License references
 

@@ -18,6 +18,101 @@ pub(crate) struct RefreshedModelState {
     pub(crate) custom_contexts_restored: bool,
 }
 
+pub(crate) fn runtime_catalog_inputs_changed(
+    previous: &CodeyConfig,
+    current: &CodeyConfig,
+) -> bool {
+    previous.official_account_available_this_launch
+        != current.official_account_available_this_launch
+        || previous.uses_builtin_official_model_catalog()
+            != current.uses_builtin_official_model_catalog()
+        || previous.runtime_catalog_models() != current.runtime_catalog_models()
+        || previous.runtime_websocket_model_aliases() != current.runtime_websocket_model_aliases()
+        || previous.runtime_native_web_search_model_aliases()
+            != current.runtime_native_web_search_model_aliases()
+        || previous.runtime_image_detail_original_model_aliases()
+            != current.runtime_image_detail_original_model_aliases()
+        || previous.runtime_remote_compaction_model_aliases()
+            != current.runtime_remote_compaction_model_aliases()
+        || previous.runtime_plugin_model_contexts() != current.runtime_plugin_model_contexts()
+        || previous.runtime_model_contexts() != current.runtime_model_contexts()
+        || previous.runtime_model_reasoning_efforts() != current.runtime_model_reasoning_efforts()
+        || previous.runtime_catalog_display_names() != current.runtime_catalog_display_names()
+        || previous.runtime_model_speed_tiers() != current.runtime_model_speed_tiers()
+}
+
+pub(crate) fn config_requires_codey_catalog_on_disk(config: &CodeyConfig) -> bool {
+    config.local_router_enabled
+        && (!config.uses_builtin_official_model_catalog()
+            || !config.runtime_model_contexts().is_empty()
+            || !config.runtime_plugin_model_contexts().is_empty()
+            || config.needs_route_speed_catalog())
+}
+
+/// 同步刷新磁盘上已存在的运行时目录（用于插件线路变更等同步保存路径）；
+/// 若配置本身需要 Codey 运行时目录，也会在缺失时按需补建。
+pub(crate) fn refresh_existing_catalog_for_config_change(
+    previous: &CodeyConfig,
+    current: &CodeyConfig,
+    home: &std::path::Path,
+) -> Result<Option<ModelCatalogRefresh>, String> {
+    if !current.local_router_enabled || !runtime_catalog_inputs_changed(previous, current) {
+        return Ok(None);
+    }
+    let catalog_path = home.join(model_catalog::relative_path());
+    let exists = catalog_path.try_exists().map_err(|error| {
+        format!(
+            "检查 Codey 模型目录失败：{}：{error}",
+            catalog_path.display()
+        )
+    })?;
+    if !exists && !config_requires_codey_catalog_on_disk(current) {
+        return Ok(None);
+    }
+    let context = model_catalog::CatalogContext::new(&current.codex_app_path);
+    refresh_model_catalog_or_fallback_in_context(current, home, &context).map(Some)
+}
+
+/// 普通线路设置也要更新 Codex 读取的目录。配置写入失败时一并恢复目录。
+pub(crate) async fn save_config_with_route_speed_changes(
+    state: &Arc<AppState>,
+    previous: &CodeyConfig,
+    config: CodeyConfig,
+    home: &std::path::Path,
+) -> Result<CodeyConfig, String> {
+    let catalog_path = home.join(model_catalog::relative_path());
+    // 用户目录只覆盖显式声明。已有的 Codey 目录还要随线路、能力、预算与档位同步刷新，
+    // 配置需要 Codey 目录时缺失也应按需补建。
+    let catalog_changed = config.local_router_enabled
+        && (previous.user_catalog_speed_overrides() != config.user_catalog_speed_overrides()
+            || (runtime_catalog_inputs_changed(previous, &config)
+                && (config_requires_codey_catalog_on_disk(&config)
+                    || catalog_path.try_exists().map_err(|error| {
+                        format!(
+                            "检查 Codey 模型目录失败：{}：{error}",
+                            catalog_path.display()
+                        )
+                    })?)));
+    if !catalog_changed {
+        return save_config_to_store(state, config).await;
+    }
+    // 启动时账号可能先于模型模板就绪，保存线路只需刷新目录，不要求生成面板模型列表。
+    let refresh_config = config.clone();
+    let home = home.to_path_buf();
+    let refresh = tokio::task::spawn_blocking(move || {
+        let context = model_catalog::CatalogContext::new(&refresh_config.codex_app_path);
+        refresh_model_catalog_or_fallback_in_context(&refresh_config, &home, &context)
+    })
+    .await
+    .map_err(|error| format!("刷新 Codey 模型目录的任务异常退出：{error}"))??;
+    match save_config_to_store(state, config).await {
+        Ok(config) => Ok(config),
+        Err(error) => {
+            Err(rollback_model_catalog_after_config_save_async(Some(refresh), error).await)
+        }
+    }
+}
+
 #[cfg(test)]
 fn refresh_model_catalog_or_fallback_at(
     config: &CodeyConfig,
@@ -67,21 +162,21 @@ fn refresh_model_catalog_or_fallback_in_context(
                     model_catalog::CUSTOM_CONTEXT_CATALOG_UNAVAILABLE.to_string(),
                 ));
             }
-            // Freshly generated catalogs already include both overrides. Only
-            // a reused catalog needs a separate, single read/write pass.
-            if reused_cached_catalog
-                && available
-                && let Err(error) = model_catalog::apply_catalog_overrides(
+            if reused_cached_catalog && available {
+                let mut speeds = config.runtime_model_speed_tiers();
+                model_catalog::resolve_native_speed_declarations(home, context, &mut speeds);
+                if let Err(error) = model_catalog::apply_catalog_overrides(
                     home,
                     model_catalog::CatalogOverrides {
                         plugin_contexts: &runtime_plugin_model_contexts,
                         contexts: &runtime_model_contexts,
                         reasoning_efforts: &runtime_model_reasoning_efforts,
                         display_names: &runtime_display_names,
+                        speed_tiers: Some(&speeds),
                     },
-                )
-            {
-                return Err(rollback_model_catalog_snapshot(snapshot, error.to_string()));
+                ) {
+                    return Err(rollback_model_catalog_snapshot(snapshot, error.to_string()));
+                }
             }
             if let Err(error) = crate::codex_config::validate_runtime_model_contexts(
                 home,
@@ -361,6 +456,7 @@ fn try_refresh_model_catalog(
             contexts: &config.runtime_model_contexts(),
             reasoning_efforts: &config.runtime_model_reasoning_efforts(),
             display_names: &config.runtime_catalog_display_names(),
+            speed_tiers: Some(&config.runtime_model_speed_tiers()),
         },
         context,
     )

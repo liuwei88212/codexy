@@ -60,7 +60,14 @@ pub(crate) async fn runtime_renderer_model_catalog(state: &Arc<AppState>) -> Res
         runtime.as_ref().map(|runtime| &runtime.applied_config),
         applied.as_ref(),
     );
-    current_renderer_model_catalog_async(config.clone()).await
+    let mut catalog = current_renderer_model_catalog_async(config.clone()).await?;
+    if let Some(live) = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.live_catalog.as_ref())
+    {
+        live.active().await.apply_to_renderer(&mut catalog);
+    }
+    Ok(catalog)
 }
 
 async fn refresh_current_renderer(
@@ -99,17 +106,57 @@ pub(crate) async fn hot_reload_runtime_models_locked(
     if runtime.applied_config.local_router_enabled != config.local_router_enabled {
         return ModelHotReloadOutcome::default();
     }
-    let delivered =
-        if runtime_supports_current_routes_for_hot_reload(&runtime.applied_config, &config) {
-            config
-        } else {
-            config_with_launch_pinned_transport(&runtime.applied_config, &config)
-        };
-    let expected_catalog = match current_renderer_model_catalog_async(delivered.clone()).await {
+    let live = runtime.live_catalog.as_ref();
+    let mut delivered = if live.is_some() {
+        if !live_catalog_routes_compatible(&runtime.applied_config, &config) {
+            // 授权边界变化时不交付半套线路。当前进程保持上次成功的快照。
+            return ModelHotReloadOutcome::default();
+        }
+        config
+    } else if runtime_supports_current_routes_for_hot_reload(&runtime.applied_config, &config) {
+        config
+    } else {
+        config_with_launch_pinned_transport(&runtime.applied_config, &config)
+    };
+    if live.is_some_and(|catalog| catalog.blocks_custom_context(&delivered)) {
+        delivered.model_context_by_provider =
+            runtime.applied_config.model_context_by_provider.clone();
+    }
+    if live.is_none() {
+        delivered.stream_max_retries = runtime.applied_config.stream_max_retries;
+    }
+    let previous = runtime.applied_model_catalog_config().await;
+    let mut expected_catalog = match current_renderer_model_catalog_async(delivered.clone()).await {
         Ok(catalog) => catalog,
         Err(error) => return ModelHotReloadOutcome::failed(error),
     };
-    let previous = runtime.applied_model_catalog_config().await;
+    let mut previous_catalog = current_renderer_model_catalog_async(previous.clone()).await;
+    if let (Some(live), Ok(catalog)) = (live, &mut previous_catalog) {
+        live.active().await.apply_to_renderer(catalog);
+    }
+    let changed = runtime_catalog_inputs_changed(&previous, &delivered)
+        || previous.user_catalog_speed_overrides() != delivered.user_catalog_speed_overrides()
+        || previous.stream_max_retries != delivered.stream_max_retries
+        || previous.runtime_supports_websockets() != delivered.runtime_supports_websockets();
+    // 目录解析和校验先于任何可观察的状态变更。目录不变时，常规保存无需重复写盘。
+    let pending = if let Some(live) = live {
+        let next = if changed || !skip_unchanged {
+            match live.prepare(&runtime.applied_config, &delivered).await {
+                Ok(revision) => Some(revision),
+                Err(error) => return ModelHotReloadOutcome::failed(format!("{error:#}")),
+            }
+        } else {
+            None
+        };
+        let revision = match &next {
+            Some(revision) => Arc::clone(revision),
+            None => live.active().await,
+        };
+        revision.apply_to_renderer(&mut expected_catalog);
+        next
+    } else {
+        None
+    };
     let router_swap = if delivered.local_router_enabled {
         match runtime.sync_local_router_routes(&delivered) {
             Ok(swap) => swap,
@@ -118,13 +165,23 @@ pub(crate) async fn hot_reload_runtime_models_locked(
     } else {
         None
     };
-    if skip_unchanged
-        && let Ok(previous_catalog) = current_renderer_model_catalog_async(previous.clone()).await
-        && previous_catalog == expected_catalog
-    {
+    if skip_unchanged && !changed && previous_catalog.as_ref().ok() == Some(&expected_catalog) {
         runtime.mark_model_config_applied(&delivered).await;
         return ModelHotReloadOutcome::default();
     }
+    let previous_revision = if let (Some(live), Some(next)) = (live, pending) {
+        match live.exchange(next).await {
+            Ok(previous) => Some(previous),
+            Err(error) => {
+                if let Some(swap) = router_swap {
+                    runtime.revert_local_router_routes(swap);
+                }
+                return ModelHotReloadOutcome::failed(format!("{error:#}"));
+            }
+        }
+    } else {
+        None
+    };
     match refresh_current_renderer(&runtime, &expected_catalog).await {
         Ok(refresh) => {
             runtime.mark_model_config_applied(&delivered).await;
@@ -135,11 +192,16 @@ pub(crate) async fn hot_reload_runtime_models_locked(
                 config_apply: None,
             }
         }
-        Err(error) => {
+        Err(mut error) => {
+            if let (Some(live), Some(previous)) = (live, previous_revision)
+                && let Err(rollback) = live.exchange(previous).await
+            {
+                error.push_str(&format!("；恢复运行时模型目录失败：{rollback:#}"));
+            }
             if let Some(swap) = router_swap {
                 runtime.revert_local_router_routes(swap);
             }
-            let rollback = match current_renderer_model_catalog_async(previous).await {
+            let rollback = match previous_catalog {
                 Ok(catalog) => refresh_current_renderer(&runtime, &catalog)
                     .await
                     .map(|_| ()),

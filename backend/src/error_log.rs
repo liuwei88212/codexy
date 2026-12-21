@@ -52,7 +52,7 @@ struct ErrorVersions {
 impl ErrorVersions {
     fn current() -> Self {
         Self {
-            codey: Some(env!("CARGO_PKG_VERSION").to_string()),
+            codey: Some(env!("CODEY_APP_VERSION").to_string()),
             codex: cached_codex_app_version(),
             ..Self::default()
         }
@@ -229,7 +229,7 @@ fn normalize_record(record: &mut ErrorRecord) {
     if record.platform.trim().is_empty() {
         record.platform = std::env::consts::OS.to_string();
     }
-    record.versions.codey = Some(env!("CARGO_PKG_VERSION").to_string());
+    record.versions.codey = Some(env!("CODEY_APP_VERSION").to_string());
     record.versions.codex = record
         .versions
         .codex
@@ -1181,7 +1181,7 @@ mod tests {
         assert_eq!(records[0].timestamp, "2026-08-18T17:36:53+08:00");
         assert_eq!(
             records[1].versions.codey.as_deref(),
-            Some(env!("CARGO_PKG_VERSION"))
+            Some(env!("CODEY_APP_VERSION"))
         );
     }
 
@@ -1219,7 +1219,7 @@ mod tests {
         assert_eq!(record.timestamp, "2026-08-02T11:21:24+08:00");
         assert_eq!(
             record.versions.codey.as_deref(),
-            Some(env!("CARGO_PKG_VERSION"))
+            Some(env!("CODEY_APP_VERSION"))
         );
         assert_eq!(record.context["matchCount"], 0);
     }

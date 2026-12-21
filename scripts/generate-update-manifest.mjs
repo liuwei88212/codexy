@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
+import { validateReleaseVersion } from "./release-policy.mjs";
 
 const artifactDefinitions = [
   { platform: "macos", arch: "arm64", package_type: "app-zip", suffix: "macos-arm64-unsigned.zip" },
@@ -44,8 +45,7 @@ function parseArguments(argv) {
 }
 
 function validateReleaseIdentity(version, tag) {
-  const semver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-  if (!semver.test(version)) fail(`Version must be SemVer without a v prefix: ${version}`);
+  validateReleaseVersion(version);
   if (tag !== `v${version}`) fail(`Tag ${tag} must match version ${version}`);
 }
 

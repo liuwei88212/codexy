@@ -2,9 +2,14 @@ use super::*;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StreamOutputKind {
-    Reasoning,
-    Message,
+    Reasoning(usize),
+    Message(usize),
     Tool(usize),
+}
+
+pub(crate) enum StreamMessagePart {
+    Text,
+    Refusal,
 }
 
 #[derive(Debug)]
@@ -12,6 +17,7 @@ pub(crate) struct ResponsesStreamReasoning {
     item_id: String,
     output_index: usize,
     text: String,
+    completed: bool,
 }
 
 #[derive(Debug)]
@@ -20,12 +26,14 @@ pub(crate) struct ResponsesStreamMessage {
     pub(crate) output_index: usize,
     pub(crate) text: String,
     pub(crate) refusal: String,
+    pub(crate) annotations: Vec<Value>,
     pub(crate) text_content_index: Option<usize>,
     pub(crate) refusal_content_index: Option<usize>,
     pub(crate) next_content_index: usize,
+    pub(crate) completed: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct ResponsesStreamTool {
     pub(crate) item_id: String,
     /// 在真正向下游发出 `response.output_item.added` 时才分配：被丢弃或合并掉的槽位
@@ -38,7 +46,60 @@ pub(crate) struct ResponsesStreamTool {
     pub(crate) response_input: Option<String>,
     pub(crate) emitted_arguments: usize,
     pub(crate) fallback_arguments: Option<String>,
-    pub(crate) added: bool,
+}
+
+impl ResponsesStreamTool {
+    fn add_event(&mut self, response_id: &str, output_index: usize) -> Value {
+        let name = self.response_name.as_ref().expect("tool name resolved");
+        if self.call_id.is_empty() {
+            self.call_id = format!("call_codey_{}", Uuid::new_v4());
+        }
+        self.item_id = responses_tool_call_item_id(name);
+        self.output_index = Some(output_index);
+        let item = responses_tool_call_item_with_id(
+            name,
+            self.item_id.clone(),
+            self.call_id.clone(),
+            responses_tool_call_initial_payload(name),
+            "in_progress",
+        );
+        let mut event = json!({
+            "type":"response.output_item.added",
+            "response_id":response_id,
+            "output_index":output_index,
+            "item":null,
+        });
+        event["item"] = item;
+        event
+    }
+
+    fn take_arguments_delta(&mut self) -> Option<(&str, usize, &str)> {
+        let index = self.output_index?;
+        if !self
+            .response_name
+            .as_ref()
+            .expect("published tool has a name")
+            .is_function()
+            || self.emitted_arguments == self.arguments.len()
+        {
+            return None;
+        }
+        let delta = &self.arguments[self.emitted_arguments..];
+        self.emitted_arguments = self.arguments.len();
+        Some((&self.item_id, index, delta))
+    }
+
+    fn append_arguments_delta(&mut self, response_id: &str, events: &mut Vec<Value>) {
+        if let Some((item_id, output_index, delta)) = self.take_arguments_delta() {
+            events.push(json!({
+                "type":"response.function_call_arguments.delta",
+                "response_id":response_id,
+                "item_id":item_id,
+                "output_index":output_index,
+                "delta":delta,
+            }));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -47,9 +108,8 @@ pub(crate) struct ResponsesSseState<'a> {
     pub(crate) model: String,
     pub(crate) tool_bridge: &'a ResponsesToolBridge,
     pub(crate) created_at: i64,
-    pub(crate) next_output_index: usize,
-    pub(crate) message: Option<ResponsesStreamMessage>,
-    pub(crate) reasoning: Option<ResponsesStreamReasoning>,
+    pub(crate) messages: Vec<ResponsesStreamMessage>,
+    pub(crate) reasonings: Vec<ResponsesStreamReasoning>,
     pub(crate) tools: BTreeMap<usize, ResponsesStreamTool>,
     pub(crate) output_order: Vec<StreamOutputKind>,
     pub(crate) terminal_started: bool,
@@ -62,12 +122,31 @@ impl<'a> ResponsesSseState<'a> {
             model: model.to_string(),
             tool_bridge,
             created_at: current_unix_timestamp(),
-            next_output_index: 0,
-            message: None,
-            reasoning: None,
+            messages: Vec::new(),
+            reasonings: Vec::new(),
             tools: BTreeMap::new(),
             output_order: Vec::new(),
             terminal_started: false,
+        }
+    }
+
+    pub(crate) fn active_message(&self) -> Option<&ResponsesStreamMessage> {
+        match self.output_order.last() {
+            Some(&StreamOutputKind::Message(index)) => self
+                .messages
+                .get(index)
+                .filter(|message| !message.completed),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn active_message_mut(&mut self) -> Option<&mut ResponsesStreamMessage> {
+        match self.output_order.last() {
+            Some(&StreamOutputKind::Message(index)) => self
+                .messages
+                .get_mut(index)
+                .filter(|message| !message.completed),
+            _ => None,
         }
     }
 
@@ -93,50 +172,164 @@ impl<'a> ResponsesSseState<'a> {
             .await
     }
 
-    pub(crate) fn reasoning_delta(&mut self, delta: &str) -> Vec<Value> {
+    fn finalize_open_non_tool_items(&mut self, events: &mut Vec<Value>) {
+        // 新正文或推理开始前会结束上一项。工具可以插在其后，所以不能只看输出序列末尾。
+        if let Some(message) = self.messages.last_mut() {
+            message.finish_into(&self.response_id, events);
+        }
+        if let Some(reasoning) = self.reasonings.last_mut() {
+            reasoning.finish_into(&self.response_id, events);
+        }
+    }
+
+    fn merge_split_chat_tool_slots(&mut self) {
+        if let Some((target, source)) =
+            chat_tool_merge_pair(&self.tools, |tool| tool.name.is_empty())
+            && let Some(merged) = self.tools.remove(&source)
+        {
+            let tool = self.tools.get_mut(&target).expect("named tool exists");
+            if tool.call_id.is_empty() {
+                tool.call_id = merged.call_id;
+            }
+            if tool.arguments.is_empty() {
+                tool.arguments = merged.arguments;
+            } else {
+                tool.arguments.push_str(&merged.arguments);
+            }
+        }
+    }
+
+    fn flush_pending_named_tool_at(
+        &mut self,
+        upstream_index: usize,
+        events: &mut Vec<Value>,
+    ) -> Result<()> {
+        let Some(response_name) = ({
+            let Some(tool) = self.tools.get(&upstream_index) else {
+                return Ok(());
+            };
+            if tool.output_index.is_some() || tool.name.is_empty() {
+                return Ok(());
+            }
+            self.tool_bridge
+                .restore_stream_upstream_name(&tool.name, true)?
+        }) else {
+            return Ok(());
+        };
+        self.finalize_open_non_tool_items(events);
+        let tool = self
+            .tools
+            .get_mut(&upstream_index)
+            .expect("tool entry exists");
+        tool.response_name = Some(response_name);
+        events.push(tool.add_event(&self.response_id, self.output_order.len()));
+        self.output_order
+            .push(StreamOutputKind::Tool(upstream_index));
+        tool.append_arguments_delta(&self.response_id, events);
+        Ok(())
+    }
+
+    pub(crate) fn flush_pending_named_tools(&mut self) -> Result<Vec<Value>> {
+        // 正文和推理创建时就进入输出序列，只有尚未发送的工具会造成数量差异。
+        if self.output_order.len() == self.messages.len() + self.reasonings.len() + self.tools.len()
+        {
+            return Ok(Vec::new());
+        }
+        self.merge_split_chat_tool_slots();
+        let pending: Vec<usize> = self
+            .tools
+            .iter()
+            .filter(|(_, tool)| tool.output_index.is_none() && !tool.name.is_empty())
+            .map(|(index, _)| *index)
+            .collect();
         let mut events = Vec::new();
-        if self.reasoning.is_none() {
-            let output_index = self.next_output_index;
-            self.next_output_index += 1;
+        for upstream_index in pending {
+            self.flush_pending_named_tool_at(upstream_index, &mut events)?;
+        }
+        Ok(events)
+    }
+
+    pub(crate) async fn finish_tool_block<D>(
+        &mut self,
+        downstream: &mut D,
+        upstream_index: usize,
+    ) -> Result<()>
+    where
+        D: ResponsesDownstream + ?Sized,
+    {
+        let mut events = Vec::new();
+        self.flush_pending_named_tool_at(upstream_index, &mut events)?;
+        self.write_events(downstream, events).await
+    }
+
+    pub(crate) fn reasoning_delta(&mut self, delta: &str) -> Result<Vec<Value>> {
+        let mut events = if !delta.is_empty() {
+            self.flush_pending_named_tools()?
+        } else {
+            Vec::new()
+        };
+        let active_reasoning = matches!(
+            self.output_order.last(),
+            Some(&StreamOutputKind::Reasoning(index))
+                if index + 1 == self.reasonings.len() && !self.reasonings[index].completed
+        );
+        if !active_reasoning {
+            self.finalize_open_non_tool_items(&mut events);
+            let output_index = self.output_order.len();
+            let reasoning_index = self.reasonings.len();
             let item_id = format!("rs_codey_{}", Uuid::new_v4());
             events.push(json!({
                 "type":"response.output_item.added", "response_id":self.response_id,
                 "output_index":output_index,
                 "item":chat_reasoning_item(&item_id, "", "in_progress"),
             }));
-            self.reasoning = Some(ResponsesStreamReasoning {
+            self.reasonings.push(ResponsesStreamReasoning {
                 item_id,
                 output_index,
                 text: String::new(),
+                completed: false,
             });
-            self.output_order.push(StreamOutputKind::Reasoning);
+            self.output_order
+                .push(StreamOutputKind::Reasoning(reasoning_index));
         }
-        self.reasoning
-            .as_mut()
-            .expect("reasoning exists")
-            .text
-            .push_str(delta);
-        events
+        let active = self.reasonings.last_mut().expect("reasoning exists");
+        active.text.push_str(delta);
+        if !delta.is_empty() {
+            events.push(json!({
+                "type": "response.reasoning_summary_text.delta",
+                "response_id": self.response_id,
+                "item_id": active.item_id,
+                "output_index": active.output_index,
+                "summary_index": 0,
+                "delta": delta,
+            }));
+        }
+        Ok(events)
     }
 
-    pub(crate) fn ensure_message(&mut self) -> Vec<Value> {
-        if self.message.is_some() {
-            return Vec::new();
+    pub(crate) fn ensure_message(&mut self) -> Result<Vec<Value>> {
+        let mut events = self.flush_pending_named_tools()?;
+        if self.active_message().is_some() {
+            return Ok(events);
         }
-        let output_index = self.next_output_index;
-        self.next_output_index += 1;
+        self.finalize_open_non_tool_items(&mut events);
+        let output_index = self.output_order.len();
+        let message_index = self.messages.len();
         let item_id = format!("msg_codey_{}", Uuid::new_v4());
-        self.message = Some(ResponsesStreamMessage {
+        self.messages.push(ResponsesStreamMessage {
             item_id: item_id.clone(),
             output_index,
             text: String::new(),
             refusal: String::new(),
+            annotations: Vec::new(),
             text_content_index: None,
             refusal_content_index: None,
             next_content_index: 0,
+            completed: false,
         });
-        self.output_order.push(StreamOutputKind::Message);
-        vec![json!({
+        self.output_order
+            .push(StreamOutputKind::Message(message_index));
+        events.push(json!({
             "type":"response.output_item.added",
             "response_id":self.response_id,
             "output_index":output_index,
@@ -147,83 +340,170 @@ impl<'a> ResponsesSseState<'a> {
                 "role":"assistant",
                 "content":[],
             }
-        })]
-    }
-
-    pub(crate) fn text_delta(&mut self, delta: &str) -> Vec<Value> {
-        if delta.is_empty() {
-            return Vec::new();
-        }
-        let mut events = self.ensure_message();
-        let response_id = self.response_id.clone();
-        let message = self
-            .message
-            .as_mut()
-            .expect("message state must exist after ensure_message");
-        let content_index = *message.text_content_index.get_or_insert_with(|| {
-            let index = message.next_content_index;
-            message.next_content_index += 1;
-            index
-        });
-        if message.text.is_empty() {
-            events.push(json!({
-                "type":"response.content_part.added",
-                "response_id":response_id,
-                "item_id":message.item_id,
-                "output_index":message.output_index,
-                "content_index":content_index,
-                "part":{"type":"output_text","text":"","annotations":[]},
-            }));
-        }
-        message.text.push_str(delta);
-        events.push(json!({
-            "type":"response.output_text.delta",
-            "response_id":response_id,
-            "item_id":message.item_id,
-            "output_index":message.output_index,
-            "content_index":content_index,
-            "delta":delta,
         }));
-        events
+        Ok(events)
     }
 
-    pub(crate) fn refusal_delta(&mut self, delta: &str) -> Vec<Value> {
+    pub(crate) async fn emit_message_delta<D>(
+        &mut self,
+        downstream: &mut D,
+        part: StreamMessagePart,
+        delta: &str,
+    ) -> Result<()>
+    where
+        D: ResponsesDownstream + ?Sized,
+    {
         if delta.is_empty() {
-            return Vec::new();
+            return Ok(());
         }
-        let mut events = self.ensure_message();
-        let response_id = self.response_id.clone();
+        let events = self.ensure_message()?;
+        self.write_events(downstream, events).await?;
         let message = self
-            .message
-            .as_mut()
-            .expect("message state must exist after ensure_message");
-        let content_index = *message.refusal_content_index.get_or_insert_with(|| {
-            let index = message.next_content_index;
+            .messages
+            .last_mut()
+            .expect("ensure_message created a message");
+        let (text, index, event_type) = match part {
+            StreamMessagePart::Text => (
+                &mut message.text,
+                &mut message.text_content_index,
+                "response.output_text.delta",
+            ),
+            StreamMessagePart::Refusal => (
+                &mut message.refusal,
+                &mut message.refusal_content_index,
+                "response.refusal.delta",
+            ),
+        };
+        let first = index.is_none();
+        let content_index = *index.get_or_insert_with(|| {
+            let next = message.next_content_index;
             message.next_content_index += 1;
-            index
+            next
         });
-        if message.refusal.is_empty() {
-            events.push(json!({
-                "type":"response.content_part.added",
-                "response_id":response_id,
-                "item_id":message.item_id,
-                "output_index":message.output_index,
-                "content_index":content_index,
-                "part":{"type":"refusal","refusal":""},
-            }));
+        text.push_str(delta);
+        if first {
+            let empty_part = match part {
+                StreamMessagePart::Text => json!({"type":"output_text","text":"","annotations":[]}),
+                StreamMessagePart::Refusal => json!({"type":"refusal","refusal":""}),
+            };
+            downstream
+                .write_event(&json!({
+                    "type":"response.content_part.added",
+                    "response_id":self.response_id,
+                    "item_id":message.item_id,
+                    "output_index":message.output_index,
+                    "content_index":content_index,
+                    "part":empty_part,
+                }))
+                .await?;
         }
-        message.refusal.push_str(delta);
-        events.push(json!({
-            "type":"response.refusal.delta",
-            "response_id":response_id,
-            "item_id":message.item_id,
-            "output_index":message.output_index,
-            "content_index":content_index,
-            "delta":delta,
-        }));
-        events
+        downstream
+            .write_borrowed_delta(
+                event_type,
+                &self.response_id,
+                &message.item_id,
+                message.output_index,
+                Some(content_index),
+                delta,
+            )
+            .await
     }
 
+    fn apply_tool_delta(
+        &mut self,
+        upstream_index: usize,
+        call_id: Option<&str>,
+        name_delta: Option<&str>,
+        arguments_delta: Option<&str>,
+        fallback_arguments: Option<String>,
+        final_name: bool,
+    ) -> Result<Option<Value>> {
+        let tool = self.tools.entry(upstream_index).or_default();
+        if tool.call_id.is_empty()
+            && let Some(id) = call_id
+        {
+            tool.call_id.push_str(id);
+        }
+        if let Some(name) = name_delta {
+            tool.name.push_str(name);
+        }
+        if tool.fallback_arguments.is_none() {
+            tool.fallback_arguments = fallback_arguments;
+        }
+        if let Some(arguments) = arguments_delta {
+            tool.arguments.push_str(arguments);
+        }
+        if tool.output_index.is_some() || tool.name.is_empty() {
+            return Ok(None);
+        }
+        // 未声明的 Chat 工具没有可匹配的完整名称。先接收名称分片，直到参数、
+        // 下一段正文或终态确定名称边界，避免把前缀当作可执行的工具名。
+        if !final_name
+            && tool.arguments.is_empty()
+            && !self
+                .tool_bridge
+                .upstream_to_response
+                .contains_key(&tool.name)
+        {
+            return Ok(None);
+        }
+        let Some(name) = self
+            .tool_bridge
+            .restore_stream_upstream_name(&tool.name, final_name)?
+        else {
+            return Ok(None);
+        };
+        tool.response_name = Some(name);
+        let added = tool.add_event(&self.response_id, self.output_order.len());
+        self.output_order
+            .push(StreamOutputKind::Tool(upstream_index));
+        Ok(Some(added))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn emit_tool_delta<D>(
+        &mut self,
+        downstream: &mut D,
+        upstream_index: usize,
+        call_id: Option<&str>,
+        name_delta: Option<&str>,
+        arguments_delta: Option<&str>,
+        fallback_arguments: Option<String>,
+        final_name: bool,
+    ) -> Result<()>
+    where
+        D: ResponsesDownstream + ?Sized,
+    {
+        if let Some(added) = self.apply_tool_delta(
+            upstream_index,
+            call_id,
+            name_delta,
+            arguments_delta,
+            fallback_arguments,
+            final_name,
+        )? {
+            downstream.write_event(&added).await?;
+        }
+        let tool = self
+            .tools
+            .get_mut(&upstream_index)
+            .expect("tool entry exists");
+        if let Some((item_id, output_index, delta)) = tool.take_arguments_delta() {
+            downstream
+                .write_borrowed_delta(
+                    "response.function_call_arguments.delta",
+                    &self.response_id,
+                    item_id,
+                    output_index,
+                    None,
+                    delta,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn tool_delta(
         &mut self,
         upstream_index: usize,
@@ -232,91 +512,21 @@ impl<'a> ResponsesSseState<'a> {
         arguments_delta: Option<&str>,
         fallback_arguments: Option<String>,
     ) -> Result<Vec<Value>> {
-        let response_id = self.response_id.clone();
-        let tool = self
-            .tools
-            .entry(upstream_index)
-            .or_insert_with(|| ResponsesStreamTool {
-                item_id: String::new(),
-                output_index: None,
-                call_id: String::new(),
-                name: String::new(),
-                response_name: None,
-                arguments: String::new(),
-                response_input: None,
-                emitted_arguments: 0,
-                fallback_arguments: None,
-                added: false,
-            });
-        if tool.call_id.is_empty()
-            && let Some(call_id) = call_id.filter(|value| !value.is_empty())
-        {
-            tool.call_id = call_id.to_string();
-        }
-        if let Some(name_delta) = name_delta {
-            tool.name.push_str(name_delta);
-        }
-        if tool.fallback_arguments.is_none() {
-            tool.fallback_arguments = fallback_arguments;
-        }
-        if let Some(arguments_delta) = arguments_delta {
-            tool.arguments.push_str(arguments_delta);
-        }
-        if tool.response_name.is_none()
-            && !tool.name.is_empty()
-            && let Some(response_name) = self
-                .tool_bridge
-                .restore_stream_upstream_name(&tool.name, false)?
-        {
-            tool.response_name = Some(response_name);
-        }
-
         let mut events = Vec::new();
-        if !tool.added
-            && let Some(response_name) = tool.response_name.as_ref()
-        {
-            if tool.call_id.is_empty() {
-                tool.call_id = format!("call_codey_{}", Uuid::new_v4());
-            }
-            if tool.item_id.is_empty() {
-                tool.item_id = responses_tool_call_item_id(response_name);
-            }
-            let output_index = self.next_output_index;
-            self.next_output_index += 1;
-            tool.output_index = Some(output_index);
-            tool.added = true;
-            self.output_order
-                .push(StreamOutputKind::Tool(upstream_index));
-            events.push(json!({
-                "type":"response.output_item.added",
-                "response_id":response_id,
-                "output_index":output_index,
-                "item":responses_tool_call_item_with_id(
-                    response_name,
-                    tool.item_id.clone(),
-                    tool.call_id.clone(),
-                    responses_tool_call_initial_payload(response_name),
-                    "in_progress",
-                )
-            }));
+        if let Some(added) = self.apply_tool_delta(
+            upstream_index,
+            call_id,
+            name_delta,
+            arguments_delta,
+            fallback_arguments,
+            false,
+        )? {
+            events.push(added);
         }
-        if tool.added
-            && tool
-                .response_name
-                .as_ref()
-                .is_some_and(ResponsesToolName::is_function)
-            && tool.emitted_arguments < tool.arguments.len()
-        {
-            let delta = &tool.arguments[tool.emitted_arguments..];
-            events.push(json!({
-                "type":"response.function_call_arguments.delta",
-                "response_id":response_id,
-                "item_id":tool.item_id,
-                "output_index":tool.output_index.expect("added tool owns an output index"),
-                "delta":delta,
-            }));
-            tool.emitted_arguments = tool.arguments.len();
-        }
+        self.tools
+            .get_mut(&upstream_index)
+            .expect("tool entry exists")
+            .append_arguments_delta(&self.response_id, &mut events);
         Ok(events)
     }
 
@@ -345,92 +555,13 @@ impl<'a> ResponsesSseState<'a> {
         // 上游可能先发一个空的 tool_calls 槽位（例如 `tool_calls:[{}]`）再把内容补写
         // 到别的槽位，这里会剩下既无名字、也无参数和调用 ID 的空槽位。它没有任何可
         // 序列化的内容，直接丢弃，避免让整条流在收尾阶段失败。
-        let ghosts = self
-            .tools
-            .iter()
-            .filter(|(_, tool)| {
-                tool.name.is_empty() && tool.arguments.is_empty() && tool.call_id.is_empty()
-            })
-            .map(|(index, _)| *index)
-            .collect::<Vec<_>>();
-        for index in &ghosts {
-            self.tools.remove(index);
-        }
-        if !ghosts.is_empty() {
-            self.output_order.retain(
-                |kind| !matches!(kind, StreamOutputKind::Tool(index) if ghosts.contains(index)),
-            );
-        }
+        self.tools.retain(|_, tool| {
+            !(tool.name.is_empty() && tool.arguments.is_empty() && tool.call_id.is_empty())
+        });
         // 上游把同一次调用拆成两种形状时（索引式增量给出 id 和参数、legacy 增量补名字，
         // 或相反），把缺名字的槽位并入唯一已命名的另一种形状。缺名字的槽位还没有向下游
         // 发出任何事件，因此这一步不会与已下发的事件冲突。
-        if let Some((target, source)) =
-            chat_tool_merge_pair(&self.tools, |tool| tool.name.is_empty())
-            && let Some(merged) = self.tools.remove(&source)
-        {
-            let tool = self.tools.get_mut(&target).expect("named tool exists");
-            if tool.call_id.is_empty() {
-                tool.call_id = merged.call_id;
-            }
-            if tool.arguments.is_empty() {
-                tool.arguments = merged.arguments;
-            } else {
-                tool.arguments.push_str(&merged.arguments);
-            }
-        }
-        let mut events = Vec::new();
-        if let Some(reasoning) = self.reasoning.as_ref() {
-            events.push(json!({
-                "type":"response.output_item.done", "response_id":self.response_id,
-                "output_index":reasoning.output_index,
-                "item":chat_reasoning_item(&reasoning.item_id, &reasoning.text, "completed"),
-            }));
-        }
-        if let Some(message) = self.message.as_ref() {
-            if let Some(content_index) = message.text_content_index {
-                events.push(json!({
-                    "type":"response.output_text.done",
-                    "response_id":self.response_id,
-                    "item_id":message.item_id,
-                    "output_index":message.output_index,
-                    "content_index":content_index,
-                    "text":message.text,
-                }));
-                events.push(json!({
-                    "type":"response.content_part.done",
-                    "response_id":self.response_id,
-                    "item_id":message.item_id,
-                    "output_index":message.output_index,
-                    "content_index":content_index,
-                    "part":{"type":"output_text","text":message.text,"annotations":[]},
-                }));
-            }
-            if let Some(content_index) = message.refusal_content_index {
-                events.push(json!({
-                    "type":"response.refusal.done",
-                    "response_id":self.response_id,
-                    "item_id":message.item_id,
-                    "output_index":message.output_index,
-                    "content_index":content_index,
-                    "refusal":message.refusal,
-                }));
-                events.push(json!({
-                    "type":"response.content_part.done",
-                    "response_id":self.response_id,
-                    "item_id":message.item_id,
-                    "output_index":message.output_index,
-                    "content_index":content_index,
-                    "part":{"type":"refusal","refusal":message.refusal},
-                }));
-            }
-            events.push(json!({
-                "type":"response.output_item.done",
-                "response_id":self.response_id,
-                "output_index":message.output_index,
-                "item":stream_message_item(message),
-            }));
-        }
-
+        self.merge_split_chat_tool_slots();
         for (&upstream_index, tool) in &mut self.tools {
             if tool.arguments.is_empty()
                 && let Some(fallback) = tool.fallback_arguments.take()
@@ -444,12 +575,12 @@ impl<'a> ResponsesSseState<'a> {
             let response_name = self
                 .tool_bridge
                 .restore_stream_upstream_name(&tool.name, true)?;
-            if tool.response_name.is_none() {
-                tool.response_name = response_name;
+            if tool.output_index.is_some() && tool.response_name != response_name {
+                anyhow::bail!(
+                    "上游在工具名称发出后更改了名称（index={upstream_index}），请在发送参数前提供完整名称"
+                );
             }
-            if tool.call_id.is_empty() {
-                tool.call_id = format!("call_codey_{}", Uuid::new_v4());
-            }
+            tool.response_name = response_name;
             let response_name = tool
                 .response_name
                 .as_ref()
@@ -460,116 +591,110 @@ impl<'a> ResponsesSseState<'a> {
                     "流式 custom function arguments",
                 )?);
             }
-            if tool.item_id.is_empty() {
-                tool.item_id = responses_tool_call_item_id(response_name);
-            }
-            if !tool.added {
-                let output_index = self.next_output_index;
-                self.next_output_index += 1;
-                tool.output_index = Some(output_index);
-                tool.added = true;
+            if tool.output_index.is_none() {
                 self.output_order
                     .push(StreamOutputKind::Tool(upstream_index));
-                events.push(json!({
-                    "type":"response.output_item.added",
-                    "response_id":self.response_id,
-                    "output_index":output_index,
-                    "item":responses_tool_call_item_with_id(
-                        response_name,
-                        tool.item_id.clone(),
-                        tool.call_id.clone(),
-                        responses_tool_call_initial_payload(response_name),
-                        "in_progress",
-                    )
-                }));
             }
-            let output_index = tool.output_index.expect("added tool owns an output index");
-            if response_name.is_custom() {
-                let input = tool.response_input.as_deref().unwrap_or_default();
-                if !input.is_empty() {
-                    events.push(json!({
-                        "type":"response.custom_tool_call_input.delta",
-                        "response_id":self.response_id,
-                        "item_id":tool.item_id,
-                        "output_index":output_index,
-                        "delta":input,
-                    }));
-                }
-                events.push(json!({
-                    "type":"response.custom_tool_call_input.done",
-                    "response_id":self.response_id,
-                    "item_id":tool.item_id,
-                    "output_index":output_index,
-                    "input":input,
-                }));
-            } else if response_name.is_function() {
-                if tool.emitted_arguments < tool.arguments.len() {
-                    let delta = &tool.arguments[tool.emitted_arguments..];
-                    events.push(json!({
-                        "type":"response.function_call_arguments.delta",
-                        "response_id":self.response_id,
-                        "item_id":tool.item_id,
-                        "output_index":output_index,
-                        "delta":delta,
-                    }));
-                    tool.emitted_arguments = tool.arguments.len();
-                }
-                events.push(json!({
-                    "type":"response.function_call_arguments.done",
-                    "response_id":self.response_id,
-                    "item_id":tool.item_id,
-                    "output_index":output_index,
-                    "arguments":tool.arguments,
-                }));
-            }
-            events.push(json!({
-                "type":"response.output_item.done",
-                "response_id":self.response_id,
-                "output_index":output_index,
-                "item":stream_tool_item(tool)?,
-            }));
         }
 
-        let output = self
-            .output_order
-            .iter()
-            .filter_map(|kind| match kind {
-                StreamOutputKind::Reasoning => self.reasoning.as_ref().map(|reasoning| {
-                    Ok(chat_reasoning_item(
+        let mut events = Vec::new();
+        let mut output = Vec::with_capacity(self.output_order.len());
+        for (output_index, &kind) in self.output_order.iter().enumerate() {
+            match kind {
+                StreamOutputKind::Reasoning(index) => {
+                    let reasoning = &mut self.reasonings[index];
+                    reasoning.finish_into(&self.response_id, &mut events);
+                    output.push(chat_reasoning_item(
                         &reasoning.item_id,
                         &reasoning.text,
                         "completed",
-                    ))
-                }),
-                StreamOutputKind::Message => self
-                    .message
-                    .as_ref()
-                    .map(|message| Ok(stream_message_item(message))),
-                StreamOutputKind::Tool(index) => self.tools.get(index).map(stream_tool_item),
-            })
-            .collect::<Result<Vec<_>>>()?;
+                    ));
+                }
+                StreamOutputKind::Message(index) => {
+                    let message = &mut self.messages[index];
+                    message.finish_into(&self.response_id, &mut events);
+                    output.push(stream_message_item(message));
+                }
+                StreamOutputKind::Tool(upstream_index) => {
+                    let tool = self
+                        .tools
+                        .get_mut(&upstream_index)
+                        .expect("published tool exists");
+                    if tool.output_index.is_none() {
+                        events.push(tool.add_event(&self.response_id, output_index));
+                    }
+                    let response_name = tool
+                        .response_name
+                        .as_ref()
+                        .expect("response tool name must be restored before serialization");
+                    if response_name.is_custom() {
+                        let input = tool.response_input.as_deref().unwrap_or_default();
+                        if !input.is_empty() {
+                            events.push(json!({
+                                "type":"response.custom_tool_call_input.delta",
+                                "response_id":self.response_id,
+                                "item_id":tool.item_id,
+                                "output_index":output_index,
+                                "delta":input,
+                            }));
+                        }
+                        events.push(json!({
+                            "type":"response.custom_tool_call_input.done",
+                            "response_id":self.response_id,
+                            "item_id":tool.item_id,
+                            "output_index":output_index,
+                            "input":input,
+                        }));
+                    } else if response_name.is_function() {
+                        tool.append_arguments_delta(&self.response_id, &mut events);
+                        events.push(json!({
+                            "type":"response.function_call_arguments.done",
+                            "response_id":self.response_id,
+                            "item_id":tool.item_id,
+                            "output_index":output_index,
+                            "arguments":tool.arguments,
+                        }));
+                    }
+                    let item = stream_tool_item(tool)?;
+                    events.push(json!({
+                        "type":"response.output_item.done",
+                        "response_id":self.response_id,
+                        "output_index":output_index,
+                        "item":item,
+                    }));
+                    output.push(item);
+                }
+            }
+        }
+
+        let output_text: String = self
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect();
         let status = if incomplete_reason.is_some() {
             "incomplete"
         } else {
             "completed"
         };
-        downstream.remember_adapted_response(&self.response_id, &output)?;
+        if let Some(history) = downstream.adapted_history() {
+            history.stage_output(&output)?;
+        }
         let mut response = json!({
             "id":self.response_id,
             "object":"response",
             "created_at":self.created_at,
             "status":status,
             "model":self.model,
-            "output":output,
-            "output_text":self.message.as_ref().map(|message| message.text.as_str()).unwrap_or(""),
+            "output":null,
+            "output_text":null,
             "error":Value::Null,
             "incomplete_details":incomplete_reason.map(|reason| json!({"reason":reason})),
         });
+        response["output"] = Value::Array(output);
+        response["output_text"] = Value::String(output_text);
         if let Some(usage) = usage {
-            response
-                .as_object_mut()
-                .expect("streaming Responses wrapper must be an object")
-                .insert("usage".to_string(), usage);
+            response["usage"] = usage;
         }
         let terminal_type = if incomplete_reason.is_some() {
             "response.incomplete"
@@ -578,9 +703,12 @@ impl<'a> ResponsesSseState<'a> {
         };
         self.write_events(downstream, events).await?;
         self.terminal_started = true;
-        downstream
-            .write_event(&json!({"type":terminal_type,"response":response}))
-            .await?;
+        let mut terminal = json!({"type":terminal_type,"response":null});
+        terminal["response"] = response;
+        downstream.write_event(&terminal).await?;
+        if let Some(history) = downstream.adapted_history() {
+            history.commit_response(&self.response_id);
+        }
         downstream.finish_event_stream().await
     }
 
@@ -632,28 +760,91 @@ impl<'a> ResponsesSseState<'a> {
     }
 }
 
+impl ResponsesStreamReasoning {
+    fn finish_into(&mut self, response_id: &str, events: &mut Vec<Value>) {
+        if self.completed {
+            return;
+        }
+        events.push(json!({
+            "type":"response.output_item.done",
+            "response_id":response_id,
+            "output_index":self.output_index,
+            "item":chat_reasoning_item(&self.item_id, &self.text, "completed"),
+        }));
+        self.completed = true;
+    }
+}
+
+impl ResponsesStreamMessage {
+    fn finish_into(&mut self, response_id: &str, events: &mut Vec<Value>) {
+        if self.completed {
+            return;
+        }
+        if let Some(content_index) = self.text_content_index {
+            events.push(json!({
+                "type":"response.output_text.done",
+                "response_id":response_id,
+                "item_id":self.item_id,
+                "output_index":self.output_index,
+                "content_index":content_index,
+                "text":self.text,
+            }));
+            events.push(json!({
+                "type":"response.content_part.done",
+                "response_id":response_id,
+                "item_id":self.item_id,
+                "output_index":self.output_index,
+                "content_index":content_index,
+                "part":{"type":"output_text","text":self.text,"annotations":self.annotations},
+            }));
+        }
+        if let Some(content_index) = self.refusal_content_index {
+            events.push(json!({
+                "type":"response.refusal.done",
+                "response_id":response_id,
+                "item_id":self.item_id,
+                "output_index":self.output_index,
+                "content_index":content_index,
+                "refusal":self.refusal,
+            }));
+            events.push(json!({
+                "type":"response.content_part.done",
+                "response_id":response_id,
+                "item_id":self.item_id,
+                "output_index":self.output_index,
+                "content_index":content_index,
+                "part":{"type":"refusal","refusal":self.refusal},
+            }));
+        }
+        events.push(json!({
+            "type":"response.output_item.done",
+            "response_id":response_id,
+            "output_index":self.output_index,
+            "item":stream_message_item(self),
+        }));
+        self.completed = true;
+    }
+}
+
 pub(crate) fn stream_message_item(message: &ResponsesStreamMessage) -> Value {
-    let mut content = Vec::new();
+    let mut content = Vec::with_capacity(message.next_content_index);
     if message.text_content_index.is_some() {
-        content.push((
-            message.text_content_index.unwrap_or_default(),
-            json!({"type":"output_text","text":message.text,"annotations":[]}),
-        ));
+        content.push(
+            json!({"type":"output_text","text":message.text,"annotations":message.annotations}),
+        );
     }
-    if message.refusal_content_index.is_some() {
-        content.push((
-            message.refusal_content_index.unwrap_or_default(),
-            json!({"type":"refusal","refusal":message.refusal}),
-        ));
+    if let Some(index) = message.refusal_content_index {
+        content.insert(index, json!({"type":"refusal","refusal":message.refusal}));
     }
-    content.sort_by_key(|(index, _)| *index);
-    json!({
+    let mut item = json!({
         "id":message.item_id,
         "type":"message",
         "status":"completed",
         "role":"assistant",
-        "content":content.into_iter().map(|(_, part)| part).collect::<Vec<_>>(),
-    })
+        "content":null,
+    });
+    item["content"] = Value::Array(content);
+    item
 }
 
 pub(crate) fn responses_tool_call_initial_payload(tool_name: &ResponsesToolName) -> Value {
@@ -688,6 +879,71 @@ pub(crate) fn stream_tool_item(tool: &ResponsesStreamTool) -> Result<Value> {
         payload,
         "completed",
     ))
+}
+
+#[derive(serde::Serialize)]
+struct BorrowedResponsesDeltaEvent<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    response_id: &'a str,
+    item_id: &'a str,
+    output_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_index: Option<usize>,
+    delta: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_id: Option<&'a str>,
+}
+
+pub(crate) fn encode_responses_websocket_delta_event(
+    event_type: &'static str,
+    response_id: &str,
+    item_id: &str,
+    output_index: usize,
+    content_index: Option<usize>,
+    delta: &str,
+    stream_id: Option<&str>,
+) -> Result<String> {
+    serde_json::to_string(&BorrowedResponsesDeltaEvent {
+        event_type,
+        response_id,
+        item_id,
+        output_index,
+        content_index,
+        delta,
+        stream_id,
+    })
+    .context("序列化 Responses WebSocket delta 事件失败")
+}
+
+pub(crate) async fn write_responses_sse_delta_event(
+    stream: &mut TcpStream,
+    event_type: &'static str,
+    response_id: &str,
+    item_id: &str,
+    output_index: usize,
+    content_index: Option<usize>,
+    delta: &str,
+) -> Result<()> {
+    let mut payload = Vec::with_capacity(160 + delta.len());
+    payload.extend_from_slice(b"event: ");
+    payload.extend_from_slice(event_type.as_bytes());
+    payload.extend_from_slice(b"\ndata: ");
+    serde_json::to_writer(
+        &mut payload,
+        &BorrowedResponsesDeltaEvent {
+            event_type,
+            response_id,
+            item_id,
+            output_index,
+            content_index,
+            delta,
+            stream_id: None,
+        },
+    )
+    .context("序列化 Responses SSE delta 事件失败")?;
+    payload.extend_from_slice(b"\n\n");
+    write_chunked_frame(stream, &payload, "写入 Responses SSE 事件失败").await
 }
 
 pub(crate) async fn write_responses_sse_event(stream: &mut TcpStream, event: &Value) -> Result<()> {
@@ -826,50 +1082,9 @@ pub(crate) fn responses_event_sequence(response: &Value) -> Result<Vec<Value>> {
     Ok(events)
 }
 
-/// 返回序列化响应所需字节数的保守下界，避免为阈值判断复制或完整序列化响应。
-fn response_reaches_serialized_threshold(response: &Value, threshold: usize) -> bool {
-    fn add_raw(bytes: &mut usize, added: usize, threshold: usize) -> bool {
-        *bytes = bytes.saturating_add(added);
-        *bytes >= threshold
-    }
-
-    fn add(value: &Value, bytes: &mut usize, threshold: usize) -> bool {
-        let added = match value {
-            Value::Null | Value::Bool(_) => 4,
-            Value::Number(number) => number.to_string().len(),
-            Value::String(text) => text.len().saturating_add(2),
-            Value::Array(items) => {
-                let structural = 2_usize.saturating_add(items.len().saturating_sub(1));
-                return add_raw(bytes, structural, threshold)
-                    || items.iter().any(|item| add(item, bytes, threshold));
-            }
-            Value::Object(object) => {
-                let structural = 2_usize
-                    .saturating_add(3_usize.saturating_mul(object.len()))
-                    .saturating_add(object.len().saturating_sub(1));
-                if add_raw(bytes, structural, threshold) {
-                    return true;
-                }
-                for (key, value) in object {
-                    if add_raw(bytes, key.len(), threshold) || add(value, bytes, threshold) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        };
-        add_raw(bytes, added, threshold)
-    }
-
-    let mut bytes = 0;
-    add(response, &mut bytes, threshold)
-}
-
 fn should_offload_responses_event_sequence(response: &Value) -> bool {
-    response_reaches_serialized_threshold(response, REQUEST_JSON_OFFLOAD_BYTES)
-        && tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        })
+    json_value_reaches_serialized_threshold(response, REQUEST_JSON_OFFLOAD_BYTES)
+        && is_multi_thread_runtime()
 }
 
 fn run_responses_event_sequence<T>(offload: bool, build: impl FnOnce() -> T) -> T {
@@ -1049,11 +1264,11 @@ mod tests {
 
         assert!(serde_json::to_vec(&small).unwrap().len() < REQUEST_JSON_OFFLOAD_BYTES);
         assert!(serde_json::to_vec(&large).unwrap().len() >= REQUEST_JSON_OFFLOAD_BYTES);
-        assert!(!response_reaches_serialized_threshold(
+        assert!(!json_value_reaches_serialized_threshold(
             &small,
             REQUEST_JSON_OFFLOAD_BYTES
         ));
-        assert!(response_reaches_serialized_threshold(
+        assert!(json_value_reaches_serialized_threshold(
             &large,
             REQUEST_JSON_OFFLOAD_BYTES
         ));

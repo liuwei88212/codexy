@@ -349,6 +349,8 @@ fn forget_removed(config: &mut CodeyConfig, provider_ids: &[String]) {
             .declared_official_models_by_provider
             .remove(provider_id);
         config.upstream_models_by_provider.remove(provider_id);
+        config.upstream_speed_tiers_by_provider.remove(provider_id);
+        config.model_ultrafast_by_provider.remove(provider_id);
     }
 }
 

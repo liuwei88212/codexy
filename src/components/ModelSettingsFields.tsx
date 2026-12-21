@@ -14,7 +14,7 @@ import {
   reasoningEffortsEqual,
 } from "../modelReasoningEfforts";
 import { ModelContextWindowCombobox } from "./ModelContextWindowCombobox";
-import { Checkbox, Input, Select } from "./ui";
+import { Checkbox, Input, Select, Switch } from "./ui";
 
 export type ModelSettingsReasoningProps = {
   autoEfforts: readonly ModelReasoningEffort[];
@@ -30,6 +30,11 @@ export type ModelSettingsFieldsProps = {
   onChange: (policy: ModelContextConfig | undefined) => void;
   policy?: ModelContextConfig;
   reasoning?: ModelSettingsReasoningProps;
+  ultrafast?: {
+    synced: boolean;
+    override?: boolean;
+    onChange?: (value: boolean | undefined) => void;
+  };
   defaultReasoning?: {
     value: string;
     supportedLevels: readonly string[];
@@ -87,13 +92,14 @@ export function TokenKInput({
   );
 }
 
-/// 单个模型的上下文预算与思考强度声明。
+/// 单个模型的上下文预算、思考强度和速度档位。
 export function ModelSettingsFields({
   disabled,
   model,
   onChange,
   policy,
   reasoning,
+  ultrafast,
   defaultReasoning,
 }: ModelSettingsFieldsProps) {
   const selectedLevels = new Set(
@@ -120,6 +126,9 @@ export function ModelSettingsFields({
   }
   if (!followsTemplate && declaredLevels.length > 0) {
     summaryBadges.push(declaredLevels.join(" / "));
+  }
+  if (ultrafast?.override !== undefined) {
+    summaryBadges.push(ultrafast.override ? "显示 Ultrafast" : "隐藏 Ultrafast");
   }
 
   const toggleLevel = (level: string, checked: boolean) => {
@@ -156,7 +165,7 @@ export function ModelSettingsFields({
       <div className="mt-1.5 rounded-[9px] border border-[rgb(var(--codey-ink-rgb,0,0,0))]/[0.08] bg-[var(--codey-surface-sunken,#f8f8fa)] p-3 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
         <div className="mb-2.5 flex items-start justify-between gap-2">
           <p className="text-[11px] leading-[1.45] text-[var(--codey-muted,#6e6e73)]">
-            自定义值优先于上游模板；清空窗口恢复默认。未知模型默认使用 {formatTokenK(DEFAULT_CONTEXT_WINDOW_TOKENS)}K Token 保守预算，不代表服务端容量。窗口与压缩阈值的修改需重启 Codex 生效。
+            自定义值优先于上游模板；清空窗口恢复默认。未知模型默认使用 {formatTokenK(DEFAULT_CONTEXT_WINDOW_TOKENS)}K Token 保守预算，不代表服务端容量。保存后按提示生效，不改变正在处理的请求。
           </p>
           {policy && (
             <button
@@ -302,6 +311,28 @@ export function ModelSettingsFields({
             <p className="mt-2 text-[10px] leading-relaxed text-[var(--codey-subtle,#86868b)]">
               勾选该模型支持的思考强度，档位名称即发送给上游的取值。未声明时跟随上游模板自动适配，保存后立即生效。
             </p>
+          </div>
+        )}
+        {ultrafast && (
+          <div className="mt-3 flex items-center justify-between gap-2 border-t border-[rgb(var(--codey-ink-rgb,0,0,0))]/6 pt-2.5">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-medium text-[var(--codey-text-soft,#4b5563)]">显示 Ultrafast</span>
+              {ultrafast.override === undefined && (
+                <span className="text-[10px] text-[var(--codey-subtle,#86868b)]">跟随同步目录</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {ultrafast.onChange && ultrafast.override !== undefined && (
+                <button type="button" disabled={disabled} onClick={() => ultrafast.onChange?.(undefined)}
+                  className="text-[10px] font-medium text-[var(--codey-blue,#007aff)] hover:underline disabled:opacity-40">
+                  恢复跟随目录
+                </button>
+              )}
+              <Switch size="sm" aria-label={`${model} 显示 Ultrafast`}
+                checked={ultrafast.override ?? ultrafast.synced}
+                disabled={disabled || !ultrafast.onChange}
+                onCheckedChange={ultrafast.onChange} />
+            </div>
           </div>
         )}
       </div>

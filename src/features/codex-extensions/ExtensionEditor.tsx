@@ -70,7 +70,7 @@ export function ExtensionEditor({
 
       {draft.kind === "install" && (
         <div className="flex items-start gap-3 rounded-xl border border-accent/15 bg-accent/5 px-3.5 py-3 text-xs leading-relaxed">
-          <IconShieldCheck size={18} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
+          <IconShieldCheck size={18} className="mt-0.5 shrink-0 text-link" aria-hidden="true" />
           <div className="space-y-1">
             <p className="m-0 font-medium">仅安装可信来源</p>
             <p className="m-0 text-muted">从本地目录或 ZIP 复制，保留来源且不执行外部脚本。安装后默认禁用，确认可信后再启用。</p>
@@ -80,7 +80,7 @@ export function ExtensionEditor({
 
       {draft.kind === "mcp" && (
         <div className="flex items-start gap-2.5 rounded-xl bg-black/[0.025] px-3.5 py-3 text-xs leading-relaxed text-muted dark:bg-white/[0.04]">
-          <IconInfoCircle size={16} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
+          <IconInfoCircle size={16} className="mt-0.5 shrink-0 text-link" aria-hidden="true" />
           <div className="space-y-1">
             <div>
               {draft.isNew
@@ -207,6 +207,14 @@ export function ExtensionEditor({
                   </span>
                 )}
               </div>
+              {(() => {
+                const parsedName = /^name:\s*(\S+)/m.exec(draft.content)?.[1];
+                return parsedName ? (
+                  <span className="extension-tag is-mono is-blue" title={`解析到的技能名称: ${parsedName}`}>
+                    name: {parsedName}
+                  </span>
+                ) : null;
+              })()}
             </div>
             <textarea
               aria-label="SKILL.md"

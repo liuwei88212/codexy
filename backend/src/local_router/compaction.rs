@@ -27,12 +27,32 @@ pub(crate) async fn write_gateway_compaction_http_error<D: ResponsesDownstream +
     .await
 }
 
+pub(crate) fn has_valid_codey_summary_marker(item: &Value) -> Result<bool> {
+    if item.get("type").and_then(Value::as_str) != Some("compaction") {
+        return Ok(false);
+    }
+    let Some(encoded) = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .and_then(|text| text.strip_prefix(CODEY_SUMMARY_PREFIX))
+    else {
+        return Ok(false);
+    };
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .context("Codey 压缩摘要编码无效")?;
+    let text = std::str::from_utf8(&bytes).context("Codey 压缩摘要不是有效 UTF-8")?;
+    anyhow::ensure!(!text.trim().is_empty(), "Codey 压缩摘要为空");
+    Ok(true)
+}
+
 pub(crate) fn codey_summary_message(item: &Value) -> Result<Option<Value>> {
-    if item["type"] != "compaction" {
+    if item.get("type").and_then(Value::as_str) != Some("compaction") {
         return Ok(None);
     }
-    let Some(encoded) = item["encrypted_content"]
-        .as_str()
+    let Some(encoded) = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
         .and_then(|text| text.strip_prefix(CODEY_SUMMARY_PREFIX))
     else {
         return Ok(None);
@@ -1069,6 +1089,21 @@ async fn finish_compaction_event_stream<D: ResponsesDownstream + ?Sized>(
     let _ = tokio::time::timeout_at(deadline, finish).await;
 }
 
+pub(crate) fn compaction_exclusion_keys(
+    request: &HttpRequest,
+    body: &Value,
+) -> Result<Vec<String>> {
+    // 压缩互斥只锁定当前线程（含 session-only 主会话的 thread-id 别名），
+    // 不占用整棵会话树共享的 session-id，避免主子代理或并行子代理同时压缩时互相 409。
+    // 缺少自身 thread-id 的子代理或匿名请求退回按请求正文去重。
+    if let Some(key) = portable_request_key(request) {
+        return Ok(vec![key]);
+    }
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, body)?;
+    Ok(vec![format!("compact-input:{:x}", hasher.finalize())])
+}
+
 impl RouterServer {
     pub(crate) async fn proxy_with_compaction_budget<D: ResponsesDownstream + ?Sized>(
         &self,
@@ -1083,15 +1118,9 @@ impl RouterServer {
                 .proxy_parsed_responses_inner(request, body, encoded_body, kind, downstream)
                 .await;
         }
-        let keys = request_binding_keys(&request);
-        // ponytail: without a session identifier only identical requests can be
-        // deduplicated; a host revision is required for stronger idempotency.
-        let keys = if keys.is_empty() {
-            let bytes = serde_json::to_vec(&body)?;
-            vec![format!("compact-input:{:x}", Sha256::digest(bytes))]
-        } else {
-            keys
-        };
+        // ponytail: without a concrete thread identifier only identical requests
+        // can be deduplicated; a host revision is required for stronger idempotency.
+        let keys = compaction_exclusion_keys(&request, &body)?;
         let guard = match CompactionGuard::acquire(&self.bindings, keys) {
             Ok(guard) => guard,
             Err(error) => {
@@ -2196,37 +2225,23 @@ pub(crate) async fn write_gateway_compaction<D: ResponsesDownstream + ?Sized>(
 ) -> Result<()> {
     let probe = downstream.request_log_probe().cloned();
     let upstream_request_id = upstream_request_id_from_headers(response.headers());
-    let retry_advice = ResponseRetryAdvice::from_headers(response.headers());
+    let mut retry_advice = None;
     let result = await_upstream(downstream, async {
-        let mut prepared = prepare_upstream_response(response, "读取压缩摘要响应失败", probe.as_ref()).await?;
+        let mut prepared =
+            prepare_upstream_response(response, "读取压缩摘要响应失败", probe.as_ref()).await?;
+        retry_advice = prepared.retry_advice.take();
         let value = match bridge {
-            _ if !prepared.is_sse => {
-                let bytes = read_bounded_prepared_upstream_body(&mut prepared, MAX_UPSTREAM_RESPONSE_BYTES, "读取压缩摘要响应失败", probe.as_ref()).await?;
-                let value = match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(value) => value,
-                    Err(_) if bridge == ProtocolBridge::ResponsesToChatCompletions
-                        && (bytes.starts_with(b"data:") || bytes.windows(6).any(|window| window == b"\ndata:")) => {
-                        parse_chat_completion_sse_bytes(&bytes, model)?
-                    }
-                    Err(_) if bridge == ProtocolBridge::ResponsesToAnthropicMessages
-                        && (bytes.starts_with(b"event:") || bytes.starts_with(b"data:")
-                            || bytes.windows(7).any(|window| window == b"\nevent:")
-                            || bytes.windows(6).any(|window| window == b"\ndata:")) => {
-                        parse_anthropic_message_sse_bytes(&bytes, model)?
-                    }
-                    Err(error) => return Err(error).context("压缩摘要返回无效 JSON"),
-                };
-                // 在协议转换前保存失败对象，避免适配器只留下通用解析错误。
-                check_gateway_summary_failure(&value)?;
-                observe_upstream_response_model(probe.as_ref(), &value);
-                match bridge {
-                    ProtocolBridge::ResponsesToChatCompletions => chat_completion_to_responses_body_with_tool_bridge(value, model, tool_bridge)?,
-                    ProtocolBridge::ResponsesToAnthropicMessages => anthropic_message_to_responses_body_with_tool_bridge(&value, model, tool_bridge)?,
-                    _ => value,
-                }
+            ProtocolBridge::ResponsesToChatCompletions | ProtocolBridge::ResponsesToAnthropicMessages => {
+                let raw = read_adapted_message(&mut prepared, bridge, model, probe.as_ref()).await?;
+                check_gateway_summary_failure(&raw)?;
+                convert_adapted_message(raw, bridge, model, route, tool_bridge, probe.as_ref())?
             }
-            ProtocolBridge::ResponsesToChatCompletions => read_chat_completions_as_responses(&mut prepared, model, tool_bridge, probe.as_ref()).await?,
-            ProtocolBridge::ResponsesToAnthropicMessages => read_anthropic_messages_as_responses(&mut prepared, model, tool_bridge, probe.as_ref()).await?,
+            ProtocolBridge::NativeResponses if !prepared.is_sse => {
+                let bytes = read_bounded_prepared_upstream_body(&mut prepared, MAX_UPSTREAM_RESPONSE_BYTES, "读取压缩摘要响应失败", probe.as_ref()).await?;
+                let value = serde_json::from_slice::<Value>(&bytes).context("压缩摘要返回无效 JSON")?;
+                observe_upstream_response_model(probe.as_ref(), &value);
+                value
+            }
             _ => {
                 let mut accumulator = CompactionAccumulator { ordinary_response: true, ..Default::default() };
                 collect_sse_frames(&mut prepared, &mut accumulator, probe.as_ref()).await?;
@@ -2249,10 +2264,30 @@ pub(crate) async fn write_gateway_compaction<D: ResponsesDownstream + ?Sized>(
     }).await?;
     match result {
         Ok(value) => {
+            if let Some(history) = downstream.adapted_history() {
+                history.reset_pending_input_for_compaction();
+                let output = value["output"]
+                    .as_array()
+                    .expect("compaction response has output");
+                if let Err(error) = history.stage_output(output) {
+                    return downstream
+                        .write_error(
+                            413,
+                            "context_budget_exceeded",
+                            error.to_string(),
+                            Some(route),
+                        )
+                        .await;
+                }
+            }
             if stream {
                 write_compaction_response_as_events(downstream, &value).await?;
             } else {
                 downstream.write_json(200, &value).await?;
+            }
+            if let Some(history) = downstream.adapted_history() {
+                history
+                    .commit_response(value["id"].as_str().expect("compaction response has an id"));
             }
             if let Some(attempt) = portable_attempt {
                 attempt.complete();

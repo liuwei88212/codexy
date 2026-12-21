@@ -2145,7 +2145,8 @@ pub(crate) fn authorize_child_tool(
         tool_input,
     } = context;
     let loaded_rules = rules::load_logged(state_root);
-    let tool_class = rules::classify_tool(tool_name);
+    let (tool_class, also_runs_command) = crate::olem_mcp::hook_access(tool_name, tool_input)
+        .unwrap_or_else(|| (rules::classify_tool(tool_name), false));
     let store = LedgerStore::open(state_root, session_id)?;
     let mut ledger = store.load(runtime_id, session_id, now_ms)?;
     let agent_hash = hash_component(agent_id);
@@ -2240,12 +2241,22 @@ pub(crate) fn authorize_child_tool(
             .and_then(|ledger| ledger.reservations.get(task_id))
     });
     let role = bound_reservation.map(|reservation| reservation.role.as_str());
-    let decision = loaded_rules.rules.evaluate(&RuleContext {
+    let context = RuleContext {
         actor: RuleActor::Child,
         role,
         tool_name,
         tool_class,
-    });
+    };
+    let mut decision = loaded_rules.rules.evaluate(&context);
+    if also_runs_command && decision.effect == RuleEffect::Allow {
+        let command = loaded_rules.rules.evaluate(&RuleContext {
+            tool_class: ToolClass::Command,
+            ..context
+        });
+        if command.effect == RuleEffect::Deny {
+            decision = command;
+        }
+    }
     let capability_denial = match tool_class {
         ToolClass::Read => match bound_reservation {
             None => Some(format!(
@@ -2335,6 +2346,12 @@ pub(crate) fn authorize_child_tool(
                 "Codey 能力门禁：attempt `{}` 当前不具备写入权限，工具 `{tool_name}` 未执行。请停止在本子代理内重试写入，把修改建议和证据返回主代理，由主代理完成写入。",
                 reservation.attempt_id
             )),
+            Some(reservation) if also_runs_command && !reservation_declares_command(reservation) => {
+                Some(format!(
+                    "Codey 能力门禁：Olem 编辑将自动验证，attempt `{}` 未声明 command.execute，禁止工具 `{tool_name}`。",
+                    reservation.attempt_id
+                ))
+            }
             Some(_) => None,
         },
         ToolClass::Collaboration if !safe_child_reporting_tool(tool_name, tool_input) => {

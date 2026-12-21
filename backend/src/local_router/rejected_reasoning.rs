@@ -31,6 +31,8 @@ impl RejectedReasoningItems {
 
 static REJECTED_REASONING_ITEMS: LazyLock<Mutex<RejectedReasoningItems>> =
     LazyLock::new(Mutex::default);
+static HAS_REJECTED_REASONING_ITEMS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn rejected_reasoning_items() -> std::sync::MutexGuard<'static, RejectedReasoningItems> {
     REJECTED_REASONING_ITEMS
@@ -38,26 +40,109 @@ fn rejected_reasoning_items() -> std::sync::MutexGuard<'static, RejectedReasonin
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// `invalid_encrypted_content` 只在消息正文里给出 item id，例如
-/// "The encrypted content for item rs_… could not be verified."
-pub(crate) fn rejected_reasoning_item_id(error: &Value) -> Option<&str> {
-    if error.get("code").and_then(Value::as_str) != Some("invalid_encrypted_content") {
-        return None;
-    }
-    let id = error
-        .get("message")
-        .and_then(Value::as_str)?
-        .split_once("for item ")?
-        .1
-        .split_whitespace()
-        .next()?
-        .trim_end_matches(['.', ',', ':', ';']);
+const ITEM_ID_TRIM_CHARS: [char; 11] = ['.', ',', ':', ';', '\'', '"', '`', '(', ')', '[', ']'];
+
+fn valid_reasoning_item_id(candidate: &str) -> Option<&str> {
+    let id = candidate.trim_matches(ITEM_ID_TRIM_CHARS);
     (!id.is_empty()
         && id.len() <= MAX_REASONING_ITEM_ID_BYTES
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
     .then_some(id)
+}
+
+fn valid_rs_reasoning_item_id(candidate: &str) -> Option<&str> {
+    valid_reasoning_item_id(candidate).filter(|id| id.starts_with("rs_") && id.len() > 3)
+}
+
+fn extract_for_item_id(message: &str) -> Option<&str> {
+    let rest = message.split_once("for item ")?.1;
+    let token = rest.split_whitespace().next()?;
+    valid_reasoning_item_id(token)
+}
+
+fn extract_unique_rs_item_id(message: &str) -> Option<&str> {
+    if let Some(id) =
+        extract_for_item_id(message).filter(|id| id.starts_with("rs_") && id.len() > 3)
+    {
+        return Some(id);
+    }
+    let mut found: Option<&str> = None;
+    for raw_token in message.split(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ';')
+    }) {
+        let token = raw_token.trim_end_matches(['.', ':']);
+        let Some(id) = valid_rs_reasoning_item_id(token) else {
+            continue;
+        };
+        match found {
+            None => found = Some(id),
+            Some(existing) if existing == id => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+fn message_describes_encrypted_decode_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("encrypted")
+        && [
+            "decode",
+            "decoding",
+            "decrypt",
+            "decrypting",
+            "corrupted",
+            "malformed",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// 识别上游明确拒绝的 reasoning 项 ID：
+/// 1. `invalid_encrypted_content` 密文校验失败（如 `"The encrypted content for item rs_… could not be verified."`）；
+/// 2. 加密输出/密文解码报错（带明确 `rs_` item ID）；
+/// 3. `rs_` 推理项的 `item_conflict` 冲突（带明确 `rs_` item ID）。
+pub(crate) fn rejected_reasoning_item_id(error: &Value) -> Option<&str> {
+    let codes = [
+        error.get("code").and_then(Value::as_str),
+        error.pointer("/codey/originalCode").and_then(Value::as_str),
+        error.pointer("/codey/upstreamCode").and_then(Value::as_str),
+        error.get("type").and_then(Value::as_str),
+    ];
+    let has_code = |expected: &str| codes.into_iter().flatten().any(|code| code == expected);
+    let explicit_item_id = error.get("item_id").and_then(Value::as_str);
+    let message = error.get("message").and_then(Value::as_str);
+
+    if has_code("invalid_encrypted_content") {
+        return explicit_item_id
+            .and_then(valid_reasoning_item_id)
+            .or_else(|| message.and_then(extract_for_item_id))
+            .or_else(|| message.and_then(extract_unique_rs_item_id));
+    }
+
+    if has_code("item_conflict") {
+        return explicit_item_id
+            .and_then(valid_rs_reasoning_item_id)
+            .or_else(|| message.and_then(extract_unique_rs_item_id));
+    }
+
+    let explicit_decode_code = [
+        "encrypted_content_decode_error",
+        "invalid_encrypted_output",
+        "decryption_failed",
+        "failed_to_decode_encrypted_content",
+    ]
+    .iter()
+    .any(|code| has_code(code));
+    if explicit_decode_code || message.is_some_and(message_describes_encrypted_decode_failure) {
+        return explicit_item_id
+            .and_then(valid_rs_reasoning_item_id)
+            .or_else(|| message.and_then(extract_unique_rs_item_id));
+    }
+
+    None
 }
 
 pub(crate) fn responses_event_rejected_reasoning_item(event: &Value) -> Option<&str> {
@@ -71,13 +156,18 @@ pub(crate) fn responses_event_rejected_reasoning_item(event: &Value) -> Option<&
 
 pub(crate) fn http_error_rejected_reasoning_item(body: &[u8]) -> Option<String> {
     let body = serde_json::from_slice::<Value>(body).ok()?;
-    rejected_reasoning_item_id(body.get("error")?).map(str::to_string)
+    let error = body
+        .get("error")
+        .or_else(|| body.pointer("/response/error"))
+        .unwrap_or(&body);
+    rejected_reasoning_item_id(error).map(str::to_string)
 }
 
 pub(crate) fn record_rejected_reasoning_item(id: &str) {
     if !rejected_reasoning_items().insert(id) {
         return;
     }
+    HAS_REJECTED_REASONING_ITEMS.store(true, std::sync::atomic::Ordering::Release);
     record_router_failure_nonblocking(
         "local_router_reasoning_item_rejected",
         "strip_rejected_reasoning_item",
@@ -89,6 +179,9 @@ pub(crate) fn record_rejected_reasoning_item(id: &str) {
 /// 去掉上游拒绝过的 reasoning 项：保留可见摘要并删除 id 与密文，
 /// 没有可见文本时整项删除。其它条目即使 id 相同也不改动。
 pub(crate) fn strip_rejected_reasoning_items(body: &mut Value) -> bool {
+    if !HAS_REJECTED_REASONING_ITEMS.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     let rejected_items = rejected_reasoning_items();
     if rejected_items.ids.is_empty() {
         return false;

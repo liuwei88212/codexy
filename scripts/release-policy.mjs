@@ -1,9 +1,14 @@
-const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
+const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.([1-9]\d*))?(?:-((?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
 
 export function validateReleaseVersion(version) {
   const match = typeof version === "string" && version.length <= 128 ? version.match(versionPattern) : null;
-  if (!match || match[0] !== version || !match.slice(1, 4).every(part => Number.isSafeInteger(Number(part)))) throw new Error("发布版本号必须为有效的 SemVer，不支持 v 前缀或构建元数据");
+  if (!match || match[0] !== version || !match.slice(1, 4).every(part => Number.isSafeInteger(Number(part))) || Number(match[4]) > 65535) throw new Error("发布版本号必须为 SemVer 或带第四段修订号的定制版本，不支持 v 前缀或构建元数据");
   return version;
+}
+
+// Cargo 只接受三段核心版本。定制修订号在 Cargo 内用数字构建元数据承载，发布仍用四段号。
+export function cargoVersionForRelease(version) {
+  return validateReleaseVersion(version).replace(/^(\d+\.\d+\.\d+)\.(\d+)(-.*)?$/, "$1$3+$2");
 }
 
 export function releaseIdentity(version) {
@@ -27,9 +32,9 @@ export function compareReleaseVersions(left, right) {
   validateReleaseVersion(right);
   const [leftCore, leftPre] = left.split("-");
   const [rightCore, rightPre] = right.split("-");
-  const leftParts = leftCore.split(".").map(Number);
-  const rightParts = rightCore.split(".").map(Number);
-  for (let index = 0; index < 3; index++) {
+  const leftParts = [...leftCore.split(".").map(Number), 0];
+  const rightParts = [...rightCore.split(".").map(Number), 0];
+  for (let index = 0; index < 4; index++) {
     if (leftParts[index] !== rightParts[index]) return leftParts[index] < rightParts[index] ? -1 : 1;
   }
   if (leftPre === undefined || rightPre === undefined) return leftPre === rightPre ? 0 : leftPre === undefined ? 1 : -1;

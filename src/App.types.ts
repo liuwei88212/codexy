@@ -46,6 +46,7 @@ export type Profile = {
   officialAccount: boolean;
   /** 该线路来自哪个已保存的官方账号；多条官方线路靠它区分。 */
   officialAccountId?: string;
+  officialSiwc?: boolean;
   supportsRemoteCompaction?: boolean;
   remoteCompactionProtocol?: "responses" | "compactEndpoint";
   supportsWebsockets?: boolean;
@@ -126,9 +127,15 @@ export type Config = {
     string,
     Record<string, ModelReasoningEffort[]>
   >;
+  modelUltrafastByProvider?: Record<string, Record<string, boolean>>;
   manualThirdPartyModelsByProvider: Record<string, string[]>;
   declaredOfficialModelsByProvider: Record<string, string[]>;
   upstreamModelsByProvider: Record<string, string[]>;
+  upstreamSpeedTiersByProvider?: Record<string, Record<string, {
+    service_tiers?: { id: string }[];
+    additional_speed_tiers?: string[];
+    default_service_tier?: string;
+  }>>;
   modelAliasHistory?: Record<string, string>;
   defaultModel: string;
   disableTraceLogWrites: boolean;
@@ -137,6 +144,7 @@ export type Config = {
   gpuLaunchMode: "off" | "disableGpu" | "disableGpuRasterization";
   codexLaunchProxy: string;
   fastContextTools: boolean;
+  olem: OlemConfig;
   subagentOptimization: boolean;
   scopeGuard: boolean;
   subagentModel: string;
@@ -170,7 +178,25 @@ export type ModelState = {
   thirdPartyModelMetadata?: ThirdPartyModelState[];
   manualThirdPartyModels: string[];
   upstreamModels: string[];
+  syncedUltrafastModels?: string[];
   defaultModel: string;
+};
+
+export type OlemConfig = {
+  enabled: boolean;
+  indexSearch: boolean;
+  impact: boolean;
+  guardedEdits: boolean;
+  autoVerify: boolean;
+};
+
+export type OlemStatus = {
+  available: boolean;
+  userConfigured: boolean;
+  detectionFailed: boolean;
+  serverId?: string;
+  projectName?: string;
+  version?: string;
 };
 
 export type FastContextToolsStatus = {
@@ -265,6 +291,7 @@ export type RuntimeStatus = {
   maintenance?: Maintenance;
   injectionScripts?: InjectionScriptStatus[];
   fastContextToolsActive?: boolean;
+  olemActive?: boolean;
   subagentOptimizationActive?: boolean;
   notificationChannelsActive?: boolean;
   activeNotificationChannelCount?: number;

@@ -52,6 +52,7 @@ const MCP_RELOAD_EVALUATE_TIMEOUT: Duration = Duration::from_secs(20);
 const CODEY_BRIDGE_SCRIPT: &str = include_str!("../../dist-overlay/inject/codey-bridge.js");
 const MODEL_WHITELIST_INJECT_SCRIPT: &str =
     include_str!("../../dist-overlay/inject/model-whitelist-inject.js");
+const NETWORK_RECOVERY_SCRIPT: &str = include_str!("../../dist-overlay/inject/network-recovery.js");
 const RENDERER_INJECT_SCRIPT: &str = include_str!("../../dist-overlay/inject/renderer-inject.js");
 const CODEY_SESSION_TOOLS_SCRIPT: &str = include_str!("../../dist-overlay/inject/codey-inject.js");
 const PET_CONTROL_SHIELD_SCRIPT: &str =
@@ -287,6 +288,13 @@ pub fn prepare_injection_scripts(
         ),
 
         (
+            "network-recovery",
+            "网络恢复续接",
+            NETWORK_RECOVERY_SCRIPT,
+            r#"window.__codeyNetworkRecovery?.version ? "网络恢复续接已就绪" : """#.to_string(),
+            Internal,
+        ),
+        (
             "model-whitelist",
             "模型白名单",
             MODEL_WHITELIST_INJECT_SCRIPT,
@@ -435,8 +443,12 @@ pub fn prepare_injection_scripts(
             Feature,
         ));
     }
+    if !local_router_enabled {
+        builtin_scripts.retain(|(id, ..)| *id != "network-recovery");
+    }
     let mut core_bundle = String::with_capacity(
         CODEY_BRIDGE_SCRIPT.len()
+            + NETWORK_RECOVERY_SCRIPT.len()
             + MODEL_WHITELIST_INJECT_SCRIPT.len()
             + RENDERER_INJECT_SCRIPT.len()
             + PET_CONTROL_SHIELD_SCRIPT.len()
@@ -3372,7 +3384,7 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         assert!(prepared.scripts[1].contains("window.userScriptRan = true;"));
         assert!(prepared.scripts[1].contains(r#"status = "executed""#));
         assert!(prepared.scripts[1].contains("用户脚本 1 injection failed"));
-        assert_eq!(prepared.descriptors.len(), 12);
+        assert_eq!(prepared.descriptors.len(), 13);
         let user_script = prepared
             .descriptors
             .iter()
@@ -3383,9 +3395,9 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
             prepared.descriptors[0].visibility,
             InjectionScriptVisibility::Internal
         );
-        assert_eq!(prepared.descriptors[6].id, "renderer-controls");
+        assert_eq!(prepared.descriptors[7].id, "renderer-controls");
         assert_eq!(
-            prepared.descriptors[6].visibility,
+            prepared.descriptors[7].visibility,
             InjectionScriptVisibility::Internal
         );
         assert!(
@@ -3434,6 +3446,13 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
     #[test]
     fn disabled_local_router_installs_only_native_model_selection_mode() {
         let prepared = prepare_injection_scripts(false, false, false, &[]);
+
+        assert!(
+            !prepared
+                .descriptors
+                .iter()
+                .any(|descriptor| descriptor.id == "network-recovery")
+        );
 
         assert!(
             prepared
@@ -3492,10 +3511,12 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         assert_eq!(statuses[0].id, "bridge-helpers");
         assert_eq!(statuses[0].status, "effective");
         assert_eq!(statuses[0].detail.as_deref(), Some("桥接函数可调用"));
-        assert_eq!(statuses[1].id, "model-whitelist");
+        assert_eq!(statuses[1].id, "network-recovery");
         assert_eq!(statuses[1].status, "unknown");
-        assert_eq!(statuses[3].id, "security-warning-shield");
-        assert_eq!(statuses[3].status, "inactive");
+        assert_eq!(statuses[2].id, "model-whitelist");
+        assert_eq!(statuses[2].status, "unknown");
+        assert_eq!(statuses[4].id, "security-warning-shield");
+        assert_eq!(statuses[4].status, "inactive");
         assert_eq!(
             statuses.last().map(|status| status.id.as_str()),
             Some("user-script-1")

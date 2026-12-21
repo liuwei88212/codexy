@@ -43,11 +43,15 @@ pub(super) fn refresh_runtime_subagent_roles_at(
         &config.subagent_model,
         &config.subagent_reasoning_effort,
     )?;
-    let fastctx_instructions = runtime_fastctx_instructions(&constraints_dir, &state)?;
+    let tool_instructions = tool_instructions(
+        &constraints_dir,
+        state.fastctx_command.is_some(),
+        state.olem.as_ref(),
+    )?;
     let plans = plan_runtime_agent_files(
         &constraints_dir,
         &registration_roles,
-        fastctx_instructions.as_deref(),
+        tool_instructions.as_deref(),
         remote_compaction_models,
     )
     .context("预检 Codey 子代理运行时配置失败；未写入运行时配置")?;
@@ -74,7 +78,7 @@ pub(super) fn refresh_runtime_subagent_roles_at(
         let registrations = prepare_runtime_agent_files(
             &constraints_dir,
             &registration_roles,
-            fastctx_instructions.as_deref(),
+            tool_instructions.as_deref(),
             remote_compaction_models,
         )?;
         verify_runtime_agent_files(&registrations, registration_roles.len())?;

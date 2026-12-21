@@ -351,6 +351,7 @@ fn renderer_model_catalog_keeps_supported_models_before_configured_models() {
     )
     .collect::<Vec<_>>();
     let model_state = model_catalog::ModelSelectionState {
+        synced_ultrafast_models: Vec::new(),
         official_model_ids: official_models
             .iter()
             .map(|model| model.slug.clone())
@@ -387,6 +388,9 @@ fn renderer_model_catalog_keeps_supported_models_before_configured_models() {
             "route_prefix": "默认",
             "provider_id": "codey_router",
             "supports_remote_compaction": false,
+            "prefer_websockets": false,
+            "supports_native_web_search": false,
+            "supports_image_detail_original": true,
             "source_model": "gpt-5.6-sol",
             "official_account": false,
             "route_provider_id": "source-provider",
@@ -405,6 +409,9 @@ fn renderer_model_catalog_keeps_supported_models_before_configured_models() {
             "route_prefix": "默认",
             "provider_id": "codey_router",
             "supports_remote_compaction": false,
+            "prefer_websockets": false,
+            "supports_native_web_search": false,
+            "supports_image_detail_original": true,
             "source_model": "provider-fast-coder",
             "official_account": false,
             "route_provider_id": "source-provider",
@@ -526,6 +533,9 @@ fn renderer_model_catalog_routes_official_account_models_through_the_codey_route
             "route_prefix": "默认",
             "provider_id": crate::local_router::ROUTER_PROVIDER_ID,
             "supports_remote_compaction": true,
+            "prefer_websockets": true,
+            "supports_native_web_search": true,
+            "supports_image_detail_original": true,
             "source_model": "gpt-5.6-sol",
             "official_account": true,
             "route_provider_id": "openai",
@@ -533,6 +543,8 @@ fn renderer_model_catalog_routes_official_account_models_through_the_codey_route
             "model_display_name": "gpt-5.6-sol",
             "supported_reasoning_efforts": ["low", "medium"],
             "default_reasoning_effort": "low",
+            "service_tiers": [{"id":"priority", "name":"Fast", "description":"1.5x speed, increased usage"}],
+            "additional_speed_tiers": ["fast"],
         })
     );
 }

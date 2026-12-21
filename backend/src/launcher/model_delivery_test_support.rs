@@ -21,6 +21,7 @@ impl CodeyRuntime {
                 performance_detail: String::new(),
                 startup_injection_mode: String::new(),
             },
+            live_catalog: None,
             applied_model_config: RwLock::new(AppliedModelConfig::new(config.clone())),
             applied_subagent_config: RwLock::new(Arc::new(RuntimeSubagentConfig::from_config(
                 &config,

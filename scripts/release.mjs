@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { releaseIdentity } from "./release-policy.mjs";
+import { cargoVersionForRelease, releaseIdentity } from "./release-policy.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -196,7 +196,7 @@ function ensureVersionsMatch(version) {
   const packageVersion = readPackageJson().value.version;
   const cargoVersion = cargoWorkspaceVersion();
   if (packageVersion !== version) fail(`package.json version is ${packageVersion}, expected ${version}`);
-  if (cargoVersion !== version) fail(`Cargo.toml version is ${cargoVersion}, expected ${version}`);
+  if (cargoVersion !== cargoVersionForRelease(version)) fail(`Cargo.toml version is ${cargoVersion}, expected ${cargoVersionForRelease(version)}`);
 }
 
 function hasStagedChanges() {
@@ -224,7 +224,7 @@ function main() {
 
   console.log(`Preparing ${options.tag} from ${branch}`);
   updatePackageJson(options.version);
-  updateCargoToml(options.version);
+  updateCargoToml(cargoVersionForRelease(options.version));
   run("cargo", ["update", "--workspace"]);
   ensureVersionsMatch(options.version);
 

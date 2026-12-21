@@ -159,15 +159,20 @@
       ${styleScope} dd { margin: 0; text-align: right; color: color-mix(in srgb, var(--cs-text) 72%, transparent); overflow-wrap: anywhere; }
       ${styleScope} .codey-cs-note { margin: 10px 0 0; color: var(--cs-muted); font-size: 10px; line-height: 1.6; }
       /* 分屏只缩窄聊天列，按统计栏宽度收紧间距，不能依赖整个窗口宽度。 */
-      @container codey-stats (max-width: 400px) {
+      @container codey-stats (max-width: 459px) {
         #${barId} .codey-cs-groups { gap: 2px; }
         #${barId} .codey-cs-summary { gap: 2px; padding-inline: 2px; font-size: 11px; }
         #${barId} .codey-cs-icon { width: 12px; height: 12px; flex-basis: 12px; }
       }
-      @container codey-stats (max-width: 320px) {
+      @container codey-stats (max-width: 360px) {
         #${barId} .codey-cs-groups { gap: 1px; }
         #${barId} .codey-cs-summary { gap: 1px; padding-inline: 0; }
-        #${barId} .codey-cs-icon { width: 11px; height: 11px; flex-basis: 11px; }
+        #${barId} .codey-cs-icon, #${barId} .codey-cs-cache-label { display: none; }
+      }
+      @container codey-stats (max-width: 309px) {
+        #${barId} .codey-cs-groups { flex-wrap: wrap; column-gap: 8px; }
+        #${barId} .codey-cs-summary { font-size: 10px; gap: 2px; }
+        #${barId} .codey-cs-metric { overflow: hidden; text-overflow: ellipsis; }
       }
       @media (max-width: 480px) { ${styleScope} .codey-cs-details { padding: 14px; } }
     `;
@@ -225,7 +230,8 @@
         } else {
           refs.total = make("span", "codey-cs-metric codey-cs-total", "—", button);
           make("span", "", "·", button).setAttribute("aria-hidden", "true");
-          const cache = make("span", "codey-cs-metric", "缓存命中 ", button);
+          const cache = make("span", "codey-cs-metric", "", button);
+          make("span", "codey-cs-cache-label", "缓存命中 ", cache);
           refs["cache-rate"] = make("span", "codey-cs-cache-rate", "—", cache);
         }
         const panel = make("section", "codey-cs-details", "", overlay);
